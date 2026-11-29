@@ -628,7 +628,7 @@ func TestCatalogSnapshot_DisabledCount(t *testing.T) {
 	}
 }
 
-func TestCatalogStore_DiscardsSnapshotsFromOlderFormat(t *testing.T) {
+func TestCatalogStore_MigratesOlderFormatAndStripsDisabled(t *testing.T) {
 	isolateCatalogCache(t)
 	root := catalogCacheDir()
 	if root == "" {
@@ -636,28 +636,38 @@ func TestCatalogStore_DiscardsSnapshotsFromOlderFormat(t *testing.T) {
 	}
 	key := "acct-legacy"
 
-	// A versionless file models what the previous build persisted: it could carry
-	// locally synthesised disabled flags.
-	legacy := mustParse(t, catalogBody("gemini-4-neon-high", "claude-sonnet-5-5-high"))
-	payload, err := json.Marshal(map[string]any{
+	// A versionless file models what a previous build persisted. It may carry
+	// `disabled` flags that build synthesised itself.
+	body := catalogBody("gemini-4-neon-high", "claude-sonnet-5-5-high")
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatal(err)
+	}
+	payload["models"].(map[string]any)["gemini-4-neon-high"].(map[string]any)["disabled"] = true
+	legacyBody := mustMarshalBytes(t, payload)
+
+	file, err := json.Marshal(map[string]any{
 		"updatedAt": time.Now().UTC().Format(time.RFC3339Nano),
-		"body":      json.RawMessage(legacy.encode()),
+		"body":      json.RawMessage(legacyBody),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(root, key+".json")
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, payload, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, key+".json"), file, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	if entry := newCatalogStore().peek(key); entry != nil {
-		t.Fatalf("a snapshot from the old format must not be loaded, got %d models", entry.snapshot.modelCount())
+	entry := newCatalogStore().peek(key)
+	if entry == nil {
+		t.Fatal("an older snapshot must still inform the grace window, not be thrown away")
 	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Error("the stale file must be removed so it is not re-read on every call")
+	if entry.snapshot.hasModel("gemini-4-neon-high") {
+		t.Error("a synthesised disabled flag must not survive the migration as a grey row")
+	}
+	if !entry.snapshot.hasModel("claude-sonnet-5-5-high") {
+		t.Error("healthy models must survive the migration")
 	}
 }
