@@ -356,23 +356,31 @@ func (h *GeminiHandler) handleFetchAvailableModels(r *http.Request, ctx *goproxy
 	if didProbe {
 		lastProbe = time.Now()
 	}
+	now := time.Now()
 	prevSnapshot := (*catalogSnapshot)(nil)
+	var prevGrace map[string]time.Time
 	if prev != nil {
-		prevSnapshot = prev.snapshot
+		prevSnapshot, prevGrace = prev.snapshot, prev.grace
 	}
-	result := reconcileCatalog(prevSnapshot, next, alt)
+	result := reconcileCatalog(prevSnapshot, next, alt, prevGrace, now)
 
 	entry := &catalogEntry{
 		snapshot:  result.Snapshot,
 		header:    cloneHeader(resp.Header),
-		updatedAt: time.Now(),
+		updatedAt: now,
 		summary:   summarizeAvailableModels(result.Snapshot.encode()),
 		lastProbe: lastProbe,
+		grace:     result.Grace,
 	}
 
 	changed := prev == nil || prev.summary != entry.summary
 	h.catalog.store(key, entry)
 
+	switch {
+	case len(result.Held) > 0:
+		log.Printf("[Gemini] fetchAvailableModels: holding %d model(s) no endpoint serves yet (grace %v): %v",
+			len(result.Held), catalogModelGrace, result.Held)
+	}
 	switch {
 	case len(result.Dropped) > 0:
 		log.Printf("[Gemini] fetchAvailableModels: dropped %d model(s) no endpoint serves: %v",

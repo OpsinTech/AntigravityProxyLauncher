@@ -88,14 +88,46 @@ func TestParseCatalog_RejectsUnusableBodies(t *testing.T) {
 	}
 }
 
-func TestReconcileCatalog_DropsModelsNoEndpointServes(t *testing.T) {
+func TestReconcileCatalog_HoldsAVanishedModelDuringGrace(t *testing.T) {
+	// 11/29: the account lost all 17 gemini-4-* models at 15:50 and got them back at
+	// 16:42. A model that vanished inside the grace window stays selectable, so the
+	// picker does not flicker while upstream flaps between rollout buckets.
 	prev := mustParse(t, catalogBody("gemini-4-neon-high", "gemini-4-carbon-high", "claude-sonnet-5-5-high"))
 	next := mustParse(t, catalogBody("gemini-4-carbon-high", "claude-sonnet-5-5-high"))
+	now := time.Now()
 
-	res := reconcileCatalog(prev, next, nil)
+	res := reconcileCatalog(prev, next, nil, nil, now)
+
+	if !res.Snapshot.hasModel("gemini-4-neon-high") {
+		t.Fatal("a model missing for less than the grace window must be held")
+	}
+	if !renderedIDs(t, res.Snapshot)["gemini-4-neon-high"] {
+		t.Error("held model must stay in agentModelSorts, or the picker hides it anyway")
+	}
+	if modelDisabled(t, res.Snapshot, "gemini-4-neon-high") {
+		t.Error("held model must stay selectable: no greyed rows, ever")
+	}
+	if len(res.Held) != 1 || res.Held[0] != "gemini-4-neon-high" {
+		t.Errorf("held = %v, want [gemini-4-neon-high]", res.Held)
+	}
+	if len(res.Dropped) != 0 {
+		t.Errorf("dropped = %v, want none inside the grace window", res.Dropped)
+	}
+	if since, ok := res.Grace["gemini-4-neon-high"]; !ok || since.IsZero() {
+		t.Error("the grace start time must be recorded")
+	}
+}
+
+func TestReconcileCatalog_DropsAfterTheGraceExpires(t *testing.T) {
+	prev := mustParse(t, catalogBody("gemini-4-neon-high", "claude-sonnet-5-5-high"))
+	next := mustParse(t, catalogBody("claude-sonnet-5-5-high"))
+	now := time.Now()
+	grace := map[string]time.Time{"gemini-4-neon-high": now.Add(-catalogModelGrace - time.Minute)}
+
+	res := reconcileCatalog(prev, next, nil, grace, now)
 
 	if res.Snapshot.hasModel("gemini-4-neon-high") {
-		t.Fatal("a model no endpoint serves must be dropped, not kept greyed")
+		t.Error("a model missing for longer than the grace window must be dropped")
 	}
 	if renderedIDs(t, res.Snapshot)["gemini-4-neon-high"] {
 		t.Error("dropped model must not linger in agentModelSorts")
@@ -103,29 +135,39 @@ func TestReconcileCatalog_DropsModelsNoEndpointServes(t *testing.T) {
 	if len(res.Dropped) != 1 || res.Dropped[0] != "gemini-4-neon-high" {
 		t.Errorf("dropped = %v, want [gemini-4-neon-high]", res.Dropped)
 	}
+}
+
+func TestReconcileCatalog_GraceClearsWhenTheModelReturns(t *testing.T) {
+	prev := mustParse(t, catalogBody("gemini-4-neon-high", "claude-sonnet-5-5-high"))
+	next := mustParse(t, catalogBody("gemini-4-neon-high", "claude-sonnet-5-5-high"))
+	now := time.Now()
+	grace := map[string]time.Time{"gemini-4-neon-high": now.Add(-5 * time.Minute)}
+
+	res := reconcileCatalog(prev, next, nil, grace, now)
+	if since := res.Grace["gemini-4-neon-high"]; !since.IsZero() {
+		t.Errorf("grace must reset when the model reappears, got %v", since)
+	}
+	if modelDisabled(t, res.Snapshot, "gemini-4-neon-high") {
+		t.Error("a model upstream serves must stay enabled")
+	}
+}
+
+func TestReconcileCatalog_NeverSynthesisesDisabled(t *testing.T) {
+	// Regression for 11/28 20:02: greying out the models an upstream stopped serving
+	// filled the picker with unselectable rows. Holding them is allowed; marking
+	// them disabled is not.
+	prev := mustParse(t, catalogBody("gemini-4-neon-high", "gemini-4-carbon-high",
+		"gemini-4-argon-high", "claude-sonnet-5-5-high"))
+	next := mustParse(t, catalogBody("claude-sonnet-5-5-high"))
+
+	res := reconcileCatalog(prev, next, nil, nil, time.Now())
 	for id := range res.Snapshot.models {
 		if modelDisabled(t, res.Snapshot, id) {
 			t.Errorf("%s: reconcile must never synthesise disabled=true", id)
 		}
 	}
-}
-
-func TestReconcileCatalog_NeverSynthesisesDisabled(t *testing.T) {
-	// Regression for 11/28 20:02: the account lost its Gemini 4 entitlement, both
-	// endpoints answered ~21 models, and greying the missing 21 rows filled the
-	// picker with dead entries. Anything absent must simply go.
-	prev := mustParse(t, catalogBody("gemini-4-neon-high", "gemini-4-carbon-high",
-		"gemini-4-argon-high", "claude-sonnet-5-5-high"))
-	next := mustParse(t, catalogBody("claude-sonnet-5-5-high"))
-
-	res := reconcileCatalog(prev, next, nil)
-	if res.Snapshot.modelCount() != 1 {
-		t.Errorf("models = %d, want only the one upstream still serves", res.Snapshot.modelCount())
-	}
-	for _, id := range []string{"gemini-4-neon-high", "gemini-4-carbon-high", "gemini-4-argon-high"} {
-		if renderedIDs(t, res.Snapshot)[id] {
-			t.Errorf("%s still rendered", id)
-		}
+	if len(res.Dropped) != 0 {
+		t.Errorf("nothing may be dropped on the first shrunken answer: %v", res.Dropped)
 	}
 }
 
@@ -140,7 +182,7 @@ func TestReconcileCatalog_PassesThroughGoogleDisabledFlag(t *testing.T) {
 	models["gemini-4-neon-high"].(map[string]any)["disabled"] = true
 	upstream := mustParse(t, mustMarshalBytes(t, payload))
 
-	res := reconcileCatalog(nil, upstream, nil)
+	res := reconcileCatalog(nil, upstream, nil, nil, time.Now())
 	if !modelDisabled(t, res.Snapshot, "gemini-4-neon-high") {
 		t.Error("an upstream disabled=true must be preserved verbatim")
 	}
@@ -151,7 +193,7 @@ func TestReconcileCatalog_AlternateEndpointRestoresWithoutDisabling(t *testing.T
 	next := mustParse(t, catalogBody("claude-sonnet-5-5-high"))
 	alt := mustParse(t, catalogBody("gemini-4-neon-high", "gemini-4-argon-high", "claude-sonnet-5-5-high"))
 
-	res := reconcileCatalog(prev, next, alt)
+	res := reconcileCatalog(prev, next, alt, nil, time.Now())
 
 	if !res.Snapshot.hasModel("gemini-4-neon-high") {
 		t.Fatal("model the other endpoint still serves must be restored")
@@ -185,7 +227,7 @@ func TestReconcileCatalog_DoesNotShowSortEntriesWithoutModel(t *testing.T) {
 	}}
 	next = mustParse(t, mustMarshalBytes(t, payload))
 
-	res := reconcileCatalog(prev, next, nil)
+	res := reconcileCatalog(prev, next, nil, nil, time.Now())
 	if renderedIDs(t, res.Snapshot)["ghost-model"] {
 		t.Error("sort entries without a model must be pruned")
 	}
@@ -223,12 +265,14 @@ func TestCatalogStore_DiskRoundTripSurvivesRestart(t *testing.T) {
 	store := newCatalogStore()
 	snap := mustParse(t, catalogBody("gemini-4-neon-high", "claude-sonnet-5-5-high"))
 	snap0 := mustParse(t, catalogBody("claude-sonnet-5-5-high"))
-	res := reconcileCatalog(snap, snap0, nil)
+	now := time.Now()
+	res := reconcileCatalog(snap, snap0, nil, nil, now)
 	store.store(key, &catalogEntry{
 		snapshot:  res.Snapshot,
 		header:    http.Header{"Content-Type": {"application/json"}},
-		updatedAt: time.Now().Add(-time.Minute).Truncate(time.Second),
+		updatedAt: now.Add(-time.Minute).Truncate(time.Second),
 		summary:   summarizeAvailableModels(res.Snapshot.encode()),
+		grace:     res.Grace,
 	})
 
 	// A brand-new store models the proxy restarting: memory is empty, disk is not.
@@ -237,11 +281,14 @@ func TestCatalogStore_DiskRoundTripSurvivesRestart(t *testing.T) {
 	if entry == nil {
 		t.Fatal("snapshot was not reloaded from disk")
 	}
-	if entry.snapshot.hasModel("gemini-4-neon-high") {
-		t.Error("a dropped model must not reappear after a restart")
+	if !entry.snapshot.hasModel("gemini-4-neon-high") {
+		t.Error("a model held in grace must survive a restart as well")
 	}
-	if entry.snapshot.modelCount() != 1 {
-		t.Errorf("models = %d, want 1", entry.snapshot.modelCount())
+	if since, ok := entry.grace["gemini-4-neon-high"]; !ok || since.IsZero() {
+		t.Error("the grace start time must be persisted, or every restart restarts the window")
+	}
+	if entry.snapshot.modelCount() != 2 {
+		t.Errorf("models = %d, want 2", entry.snapshot.modelCount())
 	}
 	if age := time.Since(entry.updatedAt); age < time.Minute {
 		t.Errorf("entry age = %v, want the persisted ~1m", age)
@@ -554,15 +601,14 @@ func TestReconcileCatalog_DoesNotRestoreAnUpstreamDisabledModel(t *testing.T) {
 	prev := mustParse(t, catalogBody("gemini-4-neon-high", "claude-sonnet-5-5-high"))
 	next := mustParse(t, catalogBody("claude-sonnet-5-5-high"))
 
-	res := reconcileCatalog(prev, next, altWithDisabled)
-	if res.Snapshot.hasModel("gemini-4-neon-high") {
-		t.Error("a model no endpoint serves enabled must not be restored")
+	res := reconcileCatalog(prev, next, altWithDisabled, nil, time.Now())
+	// The alternate sample only carries it as disabled, so it is not restored from
+	// there; it is held from the previous snapshot instead, still selectable.
+	if modelDisabled(t, res.Snapshot, "gemini-4-neon-high") {
+		t.Error("a disabled copy must never be adopted: that is the grey row again")
 	}
-	if renderedIDs(t, res.Snapshot)["gemini-4-neon-high"] {
-		t.Error("greyed row would leak into the picker")
-	}
-	if len(res.Dropped) != 1 {
-		t.Errorf("dropped = %v, want the model to be dropped", res.Dropped)
+	if len(res.Restored) != 0 {
+		t.Errorf("restored = %v, want none from a disabled sample", res.Restored)
 	}
 }
 
@@ -582,7 +628,7 @@ func TestCatalogSnapshot_DisabledCount(t *testing.T) {
 	}
 }
 
-func TestCatalogStore_DiscardsSnapshotsFromOlderFormat(t *testing.T) {
+func TestCatalogStore_MigratesOlderFormatAndStripsDisabled(t *testing.T) {
 	isolateCatalogCache(t)
 	root := catalogCacheDir()
 	if root == "" {
@@ -590,28 +636,38 @@ func TestCatalogStore_DiscardsSnapshotsFromOlderFormat(t *testing.T) {
 	}
 	key := "acct-legacy"
 
-	// A versionless file models what the previous build persisted: it could carry
-	// locally synthesised disabled flags.
-	legacy := mustParse(t, catalogBody("gemini-4-neon-high", "claude-sonnet-5-5-high"))
-	payload, err := json.Marshal(map[string]any{
+	// A versionless file models what a previous build persisted. It may carry
+	// `disabled` flags that build synthesised itself.
+	body := catalogBody("gemini-4-neon-high", "claude-sonnet-5-5-high")
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatal(err)
+	}
+	payload["models"].(map[string]any)["gemini-4-neon-high"].(map[string]any)["disabled"] = true
+	legacyBody := mustMarshalBytes(t, payload)
+
+	file, err := json.Marshal(map[string]any{
 		"updatedAt": time.Now().UTC().Format(time.RFC3339Nano),
-		"body":      json.RawMessage(legacy.encode()),
+		"body":      json.RawMessage(legacyBody),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(root, key+".json")
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, payload, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, key+".json"), file, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	if entry := newCatalogStore().peek(key); entry != nil {
-		t.Fatalf("a snapshot from the old format must not be loaded, got %d models", entry.snapshot.modelCount())
+	entry := newCatalogStore().peek(key)
+	if entry == nil {
+		t.Fatal("an older snapshot must still inform the grace window, not be thrown away")
 	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Error("the stale file must be removed so it is not re-read on every call")
+	if entry.snapshot.hasModel("gemini-4-neon-high") {
+		t.Error("a synthesised disabled flag must not survive the migration as a grey row")
+	}
+	if !entry.snapshot.hasModel("claude-sonnet-5-5-high") {
+		t.Error("healthy models must survive the migration")
 	}
 }

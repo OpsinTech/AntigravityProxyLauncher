@@ -54,11 +54,19 @@ const (
 	// the rollout bucket per request, so a retry often lands in a full one.
 	catalogExtraSamples = 2
 
+	// catalogModelGrace keeps a model selectable while upstream flaps between
+	// rollout buckets. Live evidence 11/29: the same account lost all 17
+	// gemini-4-* models at 15:50 (41 -> 21) and got them back at 16:42 without any
+	// change on our side. Dropping on the first shrunken answer made the picker
+	// flicker for the whole interval, so a vanished model is held (enabled, never
+	// greyed) until it has been missing for this long.
+	catalogModelGrace = 15 * time.Minute
+
 	// catalogCacheVersion guards the on-disk format. A snapshot written by an older
 	// build is discarded instead of reloaded: version 1 could contain locally
 	// synthesised `disabled` flags, and carrying those forward would resurrect the
 	// greyed-out picker this version exists to prevent.
-	catalogCacheVersion = 2
+	catalogCacheVersion = 3
 
 	// catalogProbeInterval bounds how often the catalog is re-sampled when nothing
 	// looks wrong. Without it, an account that first sampled a shrunken bucket
@@ -287,6 +295,30 @@ func (c *catalogSnapshot) disabledCount() int {
 	return n
 }
 
+// withoutDisabledModels drops every model the upstream marks unavailable. Used
+// when migrating a snapshot written by an older build, whose `disabled` flags may
+// have been synthesised by us.
+func (c *catalogSnapshot) withoutDisabledModels() *catalogSnapshot {
+	if c == nil {
+		return nil
+	}
+	kept := &catalogSnapshot{
+		models:    make(map[string]json.RawMessage, len(c.models)),
+		sorts:     c.sorts,
+		top:       c.top,
+		tiered:    c.tiered,
+		hasTiered: c.hasTiered,
+	}
+	for id, raw := range c.models {
+		if modelDisabledFlag(raw) {
+			continue
+		}
+		kept.models[id] = raw
+	}
+	kept.pruneSorts()
+	return kept
+}
+
 // missingRatio reports how much of prev's catalog is absent from next.
 func missingRatio(prev, next *catalogSnapshot) float64 {
 	if prev == nil || prev.modelCount() == 0 {
@@ -304,27 +336,34 @@ func missingRatio(prev, next *catalogSnapshot) float64 {
 // reconcileResult is what a merge changed, for logging and tests.
 type reconcileResult struct {
 	Snapshot *catalogSnapshot
+	Grace    map[string]time.Time
 	Restored []string
+	Held     []string
 	Dropped  []string
 }
 
 // reconcileCatalog merges a freshly fetched authoritative catalog with the
-// previous snapshot. Only two things survive a deletion:
+// previous snapshot.
 //
-//   - a model the alternate endpoint still reports is restored as-is (the shrink
-//     was a backend-shard artifact, not an entitlement change);
-//   - top-level fields the new response stopped sending are inherited.
+//   - a model the other endpoint still serves enabled is restored as-is (the
+//     shrink was a backend-shard artifact, not an entitlement change);
+//   - a model no endpoint serves is held (verbatim, still selectable) for
+//     catalogModelGrace, because the same account was observed losing and
+//     regaining the whole gemini-4-* family inside one hour;
+//   - only a model missing for longer than that grace is dropped.
 //
-// A model no endpoint serves any more is dropped. It is NOT re-inserted with
-// `disabled: true`: the client renders such a row greyed and unselectable, so
-// synthesising the flag turns an upstream entitlement loss into a picker full of
-// dead entries (observed 11/28 20:02: 21 of 44 rows greyed). Google's own
-// `disabled` flag is passed through untouched either way.
-func reconcileCatalog(prev, next, alt *catalogSnapshot) reconcileResult {
-	res := reconcileResult{Snapshot: next}
+// Nothing here synthesises `disabled`: resting on the picker as a greyed,
+// unselectable row is what this version exists to prevent.
+func reconcileCatalog(prev, next, alt *catalogSnapshot, prevGrace map[string]time.Time, now time.Time) reconcileResult {
+	res := reconcileResult{Snapshot: next, Grace: map[string]time.Time{}}
 	if next == nil {
 		res.Snapshot = prev
+		res.Grace = prevGrace
 		return res
+	}
+	for id := range next.models {
+		// Present upstream again: any grace from an earlier flap is over.
+		res.Grace[id] = time.Time{}
 	}
 	if prev == nil {
 		next.pruneSorts()
@@ -341,8 +380,19 @@ func reconcileCatalog(prev, next, alt *catalogSnapshot) reconcileResult {
 			res.Restored = append(res.Restored, id)
 			continue
 		}
-		// Either no endpoint serves it, or the only sample that still carries it
-		// reports disabled=true — restoring that would render an unselectable row.
+		since, held := prevGrace[id]
+		if !held || since.IsZero() {
+			since = now
+		}
+		if now.Sub(since) <= catalogModelGrace {
+			// Keep serving it exactly as it was; a later refresh re-samples and
+			// restores it the moment upstream serves it again.
+			next.models[id] = prev.models[id]
+			next.ensureInSorts(id)
+			res.Grace[id] = since
+			res.Held = append(res.Held, id)
+			continue
+		}
 		res.Dropped = append(res.Dropped, id)
 	}
 
@@ -375,6 +425,7 @@ func reconcileCatalog(prev, next, alt *catalogSnapshot) reconcileResult {
 
 	next.pruneSorts()
 	sort.Strings(res.Restored)
+	sort.Strings(res.Held)
 	sort.Strings(res.Dropped)
 	return res
 }
@@ -389,6 +440,9 @@ type catalogEntry struct {
 	header    http.Header
 	updatedAt time.Time
 	summary   string
+	// grace records when a model first went missing, so a flap shorter than
+	// catalogModelGrace does not remove it from the picker.
+	grace map[string]time.Time
 	// lastProbe is when the catalog was last cross-checked against the other
 	// endpoint (cold start, shrink arbitration, or the periodic widen).
 	lastProbe time.Time
@@ -578,10 +632,11 @@ func sanitizeCatalogKey(key string) string {
 }
 
 type catalogDiskFile struct {
-	Version   int             `json:"version"`
-	UpdatedAt time.Time       `json:"updatedAt"`
-	LastProbe time.Time       `json:"lastProbe,omitempty"`
-	Body      json.RawMessage `json:"body"`
+	Version   int                  `json:"version"`
+	UpdatedAt time.Time            `json:"updatedAt"`
+	LastProbe time.Time            `json:"lastProbe,omitempty"`
+	Grace     map[string]time.Time `json:"grace,omitempty"`
+	Body      json.RawMessage      `json:"body"`
 }
 
 func loadCatalogFromDisk(key string) *catalogEntry {
@@ -597,17 +652,21 @@ func loadCatalogFromDisk(key string) *catalogEntry {
 	if err := json.Unmarshal(raw, &file); err != nil || len(file.Body) == 0 {
 		return nil
 	}
-	if file.Version != catalogCacheVersion {
-		log.Printf("[Gemini] catalog cache: discarding %s from cache format v%d (want v%d)",
-			key, file.Version, catalogCacheVersion)
-		if path := catalogDiskPath(key); path != "" {
-			os.Remove(path)
-		}
-		return nil
-	}
 	snap, err := parseCatalog(file.Body)
 	if err != nil {
 		return nil
+	}
+	if file.Version != catalogCacheVersion {
+		// The body is still the best evidence of what this account had, and throwing
+		// it away costs the grace window on the very first fetch after an upgrade
+		// (observed: a binary upgrade at 16:50 lost all 17 gemini-4-* models because
+		// prev became nil and nothing was there to hold them). Keep the snapshot but
+		// strip every `disabled` model: older formats could carry flags we
+		// synthesised ourselves, and those must never come back as grey rows.
+		before := snap.modelCount()
+		snap = snap.withoutDisabledModels()
+		log.Printf("[Gemini] catalog cache: migrated %s from v%d to v%d (%d -> %d models, disabled entries dropped)",
+			key, file.Version, catalogCacheVersion, before, snap.modelCount())
 	}
 	updatedAt := file.UpdatedAt
 	if updatedAt.IsZero() {
@@ -619,6 +678,7 @@ func loadCatalogFromDisk(key string) *catalogEntry {
 		updatedAt: updatedAt,
 		summary:   summarizeAvailableModels(file.Body),
 		lastProbe: file.LastProbe,
+		grace:     file.Grace,
 	}
 }
 
@@ -635,6 +695,7 @@ func saveCatalogToDisk(key string, entry *catalogEntry) {
 		Version:   catalogCacheVersion,
 		UpdatedAt: entry.updatedAt,
 		LastProbe: entry.lastProbe,
+		Grace:     entry.grace,
 		Body:      entry.snapshot.encode(),
 	})
 	if err != nil {
