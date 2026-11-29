@@ -295,6 +295,30 @@ func (c *catalogSnapshot) disabledCount() int {
 	return n
 }
 
+// withoutDisabledModels drops every model the upstream marks unavailable. Used
+// when migrating a snapshot written by an older build, whose `disabled` flags may
+// have been synthesised by us.
+func (c *catalogSnapshot) withoutDisabledModels() *catalogSnapshot {
+	if c == nil {
+		return nil
+	}
+	kept := &catalogSnapshot{
+		models:    make(map[string]json.RawMessage, len(c.models)),
+		sorts:     c.sorts,
+		top:       c.top,
+		tiered:    c.tiered,
+		hasTiered: c.hasTiered,
+	}
+	for id, raw := range c.models {
+		if modelDisabledFlag(raw) {
+			continue
+		}
+		kept.models[id] = raw
+	}
+	kept.pruneSorts()
+	return kept
+}
+
 // missingRatio reports how much of prev's catalog is absent from next.
 func missingRatio(prev, next *catalogSnapshot) float64 {
 	if prev == nil || prev.modelCount() == 0 {
@@ -628,17 +652,21 @@ func loadCatalogFromDisk(key string) *catalogEntry {
 	if err := json.Unmarshal(raw, &file); err != nil || len(file.Body) == 0 {
 		return nil
 	}
-	if file.Version != catalogCacheVersion {
-		log.Printf("[Gemini] catalog cache: discarding %s from cache format v%d (want v%d)",
-			key, file.Version, catalogCacheVersion)
-		if path := catalogDiskPath(key); path != "" {
-			os.Remove(path)
-		}
-		return nil
-	}
 	snap, err := parseCatalog(file.Body)
 	if err != nil {
 		return nil
+	}
+	if file.Version != catalogCacheVersion {
+		// The body is still the best evidence of what this account had, and throwing
+		// it away costs the grace window on the very first fetch after an upgrade
+		// (observed: a binary upgrade at 16:50 lost all 17 gemini-4-* models because
+		// prev became nil and nothing was there to hold them). Keep the snapshot but
+		// strip every `disabled` model: older formats could carry flags we
+		// synthesised ourselves, and those must never come back as grey rows.
+		before := snap.modelCount()
+		snap = snap.withoutDisabledModels()
+		log.Printf("[Gemini] catalog cache: migrated %s from v%d to v%d (%d -> %d models, disabled entries dropped)",
+			key, file.Version, catalogCacheVersion, before, snap.modelCount())
 	}
 	updatedAt := file.UpdatedAt
 	if updatedAt.IsZero() {
