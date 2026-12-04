@@ -17,7 +17,7 @@ struct ModelRoutingView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: LauncherTheme.sectionSpacing) {
                 headerSection
 
                 if isModelRoutingEnabled {
@@ -29,8 +29,9 @@ struct ModelRoutingView: View {
                 }
                 Spacer()
             }
-            .padding(24)
+            .padding(LauncherTheme.pagePadding)
         }
+        .background(LauncherTheme.canvasBackground)
         .onAppear {
             appState.loadProxyConfigIfNeeded()
             appState.loadModelRoutingConfigIfNeeded()
@@ -38,45 +39,52 @@ struct ModelRoutingView: View {
     }
 
     private var disabledBanner: some View {
-        VStack(spacing: 16) {
-            Spacer().frame(height: 40)
-            Image(systemName: "arrow.triangle.branch")
-                .font(.system(size: 40))
-                .foregroundStyle(.secondary.opacity(0.4))
+        VStack(spacing: 14) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Color.purple.opacity(0.10))
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.system(size: 24, weight: .semibold))
+                    .foregroundStyle(.purple.opacity(0.85))
+            }
+            .frame(width: 58, height: 58)
+
             Text("模型映射未启用")
-                .font(.title3)
-                .foregroundStyle(.secondary)
+                .font(.system(size: 16, weight: .semibold))
             Text("请先在「代理设置」中开启「模型映射」开关，然后再配置映射规则。")
-                .font(.subheadline)
+                .font(.system(size: 12.5))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+
             Button("前往代理设置") {
                 appState.selectedTab = .proxySettings
             }
-            .buttonStyle(.bordered)
-            .tint(.blue)
-            Spacer()
+            .primaryActionStyle()
+            .padding(.top, 2)
         }
+        .padding(.vertical, 40)
         .frame(maxWidth: .infinity)
+        .cardStyle()
     }
 
     // MARK: - Header
 
     private var headerSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Image(systemName: "arrow.triangle.branch")
-                    .font(.title2)
-                    .foregroundStyle(.purple)
-                Text("模型映射 (Model Routing)")
-                    .font(.title2)
-                    .bold()
+        LauncherPageHeader(
+            icon: "arrow.triangle.branch",
+            iconColor: .purple,
+            title: "模型映射 (Model Routing)",
+            subtitle: "配置模型转译规则，将目标应用的 AI 接口请求无缝映射到第三方兼容提供商。",
+            trailing: {
+                HStack(spacing: 8) {
+                    StatusDotBadge(
+                        text: isModelRoutingEnabled ? "已启用" : "未启用",
+                        color: isModelRoutingEnabled ? .purple : .secondary
+                    )
+                }
             }
-            Text("配置模型转译规则，将目标应用的 AI 接口请求无缝映射到第三方兼容提供商。")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .padding(.leading, 32)
-        }
+        )
     }
 
     // MARK: - 模型路由业务配置（接口厂家 + 映射规则 合并为一个大卡片）
@@ -330,11 +338,11 @@ struct ModelRoutingView: View {
                             }
                         }
                         .padding(10)
-                        .background(Color(nsColor: .textBackgroundColor))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .background(LauncherTheme.insetBackground)
+                        .clipShape(RoundedRectangle(cornerRadius: LauncherTheme.innerCornerRadius))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .stroke(Color(nsColor: .separatorColor).opacity(0.4), lineWidth: 1)
+                            RoundedRectangle(cornerRadius: LauncherTheme.innerCornerRadius)
+                                .stroke(LauncherTheme.subtleBorder, lineWidth: 1)
                         )
                     }
 
@@ -451,25 +459,28 @@ struct ModelRoutingView: View {
                 .primaryActionStyle()
                 .disabled(isRestarting)
 
-                Spacer()
+                // 热重载已经在上面这条路径里覆盖了绝大多数情况；这里保留一个显式
+                // 重启入口，改了上游代理之类必须重启才生效的设置时用得上。
+                Button(action: { restartGateway() }) {
+                    ButtonLabel(icon: "arrow.triangle.2.circlepath", text: "重启网关")
+                }
+                .secondaryActionStyle()
+                .disabled(isRestarting)
 
-                if let message = statusMessage {
-                    HStack(spacing: 4) {
-                        Image(systemName: "checkmark.circle.fill")
-                        Text(message)
-                    }
-                    .font(.subheadline)
-                    .foregroundStyle(.green)
-                }
-                if let error = errorMessage {
-                    HStack(spacing: 4) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                        Text(error)
-                    }
-                    .font(.subheadline)
-                    .foregroundStyle(.red)
-                }
+                Spacer()
             }
+
+            if let message = statusMessage {
+                InlineBannerView(style: .success, message: message)
+            }
+            if let error = errorMessage {
+                InlineBannerView(style: .danger, message: error)
+            }
+
+            Text("保存并应用会通过 SIGHUP 让网关热重载路由规则：配置立即生效，网关进程不重启，正在进行的对话不会中断。只有网关未运行时才退回重启流程。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             Divider()
                 .opacity(0.5)
@@ -486,13 +497,13 @@ struct ModelRoutingView: View {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 12)
-                .fill(Color(nsColor: .controlBackgroundColor))
-                .shadow(color: Color.black.opacity(0.04), radius: 3, x: 0, y: 1)
+            RoundedRectangle(cornerRadius: LauncherTheme.cardCornerRadius, style: .continuous)
+                .fill(LauncherTheme.cardBackground)
+                .shadow(color: Color.black.opacity(0.045), radius: 8, x: 0, y: 2)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(Color(nsColor: .separatorColor).opacity(0.5), lineWidth: 1)
+            RoundedRectangle(cornerRadius: LauncherTheme.cardCornerRadius, style: .continuous)
+                .strokeBorder(LauncherTheme.cardBorder, lineWidth: 1)
         )
     }
 
@@ -504,6 +515,7 @@ struct ModelRoutingView: View {
         if let err = appState.modelRoutingErrorMessage {
             errorMessage = "保存失败: \(err)"
             statusMessage = nil
+            appState.showToast("路由配置保存失败：\(err)", kind: .failure)
             return
         }
 
@@ -514,38 +526,71 @@ struct ModelRoutingView: View {
         // 正在进行的 SSE 流不会被切断，也不需要 1~2 秒的端口空窗。
         if ProxyManager.shared.reloadGatewayRouting() {
             isRestarting = true
+            appState.showToast("路由规则已保存，正在确认网关热重载…", kind: .info, duration: 3)
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
                 let ok = ProxyManager.shared.healthCheck()
                 isRestarting = false
                 if ok {
-                    statusMessage = "路由规则已保存，网关已热重载生效（未重启）。"
+                    statusMessage = "路由规则已保存并热重载生效（网关未重启，对话不中断）。"
+                    appState.showToast("路由规则已热重载生效", kind: .success)
                 } else {
-                    errorMessage = "热重载后健康检查失败，请检查端口 18081。"
+                    errorMessage = "热重载后健康检查失败，请到「偏好设置 → 重启网关」重试。"
+                    appState.showToast("热重载后 18081 无响应，请重启网关", kind: .failure)
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
-                    statusMessage = nil
-                    errorMessage = nil
-                }
+                clearResultAfterDelay()
             }
             return
         }
 
         // 退路：网关没在跑时回到重启流程。
         isRestarting = true
+        appState.showToast("网关未运行，正在重启后应用路由…", kind: .info, duration: 4)
         ProxyManager.shared.restartProxy(reason: "routing rules saved") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
                 let ok = ProxyManager.shared.healthCheck()
                 isRestarting = false
                 if ok {
                     statusMessage = "路由规则已保存，代理已重启生效。"
+                    appState.showToast("路由规则已保存，网关已重启生效", kind: .success)
                 } else {
                     errorMessage = "代理重启后健康检查失败，请检查端口 18081。"
+                    appState.showToast("代理重启后 18081 无响应", kind: .failure)
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
-                    statusMessage = nil
-                    errorMessage = nil
-                }
+                clearResultAfterDelay()
             }
+        }
+    }
+
+    /// 显式重启网关，并把结果写进行内结论和全局提示。
+    private func restartGateway() {
+        guard !isRestarting else { return }
+        isRestarting = true
+        statusMessage = nil
+        errorMessage = nil
+        appState.showToast("正在重启网关…", kind: .info, duration: 3)
+
+        ProxyManager.shared.restartGatewayManually { outcome in
+            isRestarting = false
+            switch outcome {
+            case .healthy:
+                statusMessage = "网关已重启，18081 健康检查通过，最新路由已生效。"
+                appState.showToast("网关已重启并可用", kind: .success)
+            case .unhealthy:
+                errorMessage = "网关未在预期时间内监听 18081，请查看诊断页日志。"
+                appState.showToast("网关重启失败：18081 无响应", kind: .failure)
+            case .alreadyStarting:
+                errorMessage = "网关正在启动中，请稍后再试。"
+                appState.showToast("网关正在启动中，请稍后再试", kind: .info)
+            }
+            clearResultAfterDelay()
+        }
+    }
+
+    /// 行内结论保留 8 秒后淡出；同时弹出的全局提示由 LauncherAppState 自行倒计时。
+    private func clearResultAfterDelay() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+            statusMessage = nil
+            errorMessage = nil
         }
     }
 }
@@ -638,8 +683,8 @@ struct CollapsibleCard<HeaderTrailing: View, Content: View>: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
             .background(
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(isHeaderHovered ? Color(nsColor: .quaternaryLabelColor).opacity(0.12) : Color.clear)
+                RoundedRectangle(cornerRadius: LauncherTheme.cardCornerRadius, style: .continuous)
+                    .fill(isHeaderHovered ? Color.primary.opacity(0.035) : Color.clear)
             )
             .contentShape(Rectangle())
             .onTapGesture {
@@ -665,13 +710,13 @@ struct CollapsibleCard<HeaderTrailing: View, Content: View>: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 12)
-                .fill(Color(nsColor: .controlBackgroundColor))
-                .shadow(color: Color.black.opacity(0.04), radius: 3, x: 0, y: 1)
+            RoundedRectangle(cornerRadius: LauncherTheme.cardCornerRadius, style: .continuous)
+                .fill(LauncherTheme.cardBackground)
+                .shadow(color: Color.black.opacity(0.045), radius: 8, x: 0, y: 2)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(accentColor.opacity(0.28), lineWidth: 1)
+            RoundedRectangle(cornerRadius: LauncherTheme.cardCornerRadius, style: .continuous)
+                .strokeBorder(accentColor.opacity(0.22), lineWidth: 1)
         )
     }
 }
@@ -722,8 +767,8 @@ struct SubCollapsibleSection<Content: View>: View {
             .padding(.vertical, 6)
             .padding(.horizontal, 8)
             .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(isHovered ? Color(nsColor: .quaternaryLabelColor).opacity(0.1) : Color.clear)
+                RoundedRectangle(cornerRadius: 7)
+                    .fill(isHovered ? Color.primary.opacity(0.045) : Color.clear)
             )
             .contentShape(Rectangle())
             .onTapGesture {
@@ -927,12 +972,15 @@ struct ProviderCard: View {
         .frame(maxWidth: .infinity, minHeight: 220, alignment: .topLeading)
         .padding(16)
         .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(provider.enabled ? Color(nsColor: .textBackgroundColor) : Color(nsColor: .controlBackgroundColor).opacity(0.5))
+            RoundedRectangle(cornerRadius: LauncherTheme.innerCornerRadius, style: .continuous)
+                .fill(provider.enabled ? LauncherTheme.cardBackground : LauncherTheme.insetBackground)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(provider.enabled ? Color.green.opacity(0.35) : Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 1)
+            RoundedRectangle(cornerRadius: LauncherTheme.innerCornerRadius, style: .continuous)
+                .strokeBorder(
+                    provider.enabled ? Color.green.opacity(0.30) : LauncherTheme.subtleBorder,
+                    lineWidth: 1
+                )
         )
         .animation(.easeInOut(duration: 0.2), value: provider.enabled)
     }

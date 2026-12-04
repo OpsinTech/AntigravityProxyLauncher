@@ -67,9 +67,13 @@ struct AntigravityProxyLauncherApp: App {
     var body: some Scene {
         WindowGroup {
             HomeView()
+                .overlay(alignment: .bottom) {
+                    LauncherToastOverlay()
+                        .environmentObject(appState)
+                }
                 .environmentObject(appState)
                 .environmentObject(authViewModel)
-                .frame(minWidth: 820, minHeight: 560)
+                .frame(minWidth: 900, minHeight: 600)
                 .sheet(isPresented: Binding(
                     get: { !appState.isActivated },
                     set: { _ in }
@@ -89,58 +93,61 @@ struct AntigravityProxyLauncherApp: App {
         }
     }
 
+    /// 菜单栏里只列「装了的 / 打过补丁的 / 正在跑的」目标。
+    /// 以前会把没装的也列出来并置灰（如 Codex），菜单一半是死行，纯噪音。
+    private var visibleMenuBarApps: [TargetApp] {
+        TargetApp.allCases.filter { app in
+            guard let status = appState.allAppStatuses[app] else { return false }
+            return status.isInstalled || status.isPatched || status.isRunning
+        }
+    }
+
     @ViewBuilder
     private var menuBarContent: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            ForEach(TargetApp.allCases) { app in
-                let status = appState.allAppStatuses[app] ?? MenuBarAppStatus(app: app, isInstalled: false, isRunning: false, isPatched: false)
+        VStack(alignment: .leading, spacing: 2) {
+            if visibleMenuBarApps.isEmpty {
+                Text("未检测到已安装的目标应用")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+            }
 
-                if status.isPatched || status.isInstalled || status.isRunning {
-                    Menu {
-                        if status.isRunning {
-                            Button {
-                                appState.stopSpecificApp(app)
-                            } label: {
-                                Label("关闭", systemImage: "stop.circle")
-                            }
-                        }
-                        if status.isPatched && !status.isRunning {
-                            Button {
-                                appState.launchSpecificApp(app)
-                            } label: {
-                                Label("启动", systemImage: "play.circle")
-                            }
-                        }
-                        if status.isInstalled {
-                            Button {
-                                appState.patchSpecificApp(app)
-                            } label: {
-                                Label("修复", systemImage: "wrench")
-                            }
-                        }
-                    } label: {
-                        HStack {
-                            Image(systemName: app.iconName)
-                                .frame(width: 18)
-                            Text(app.displayName)
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            Text(status.statusText)
-                                .font(.caption)
-                                .foregroundStyle(colorForStatus(status))
+            ForEach(visibleMenuBarApps) { app in
+                let status = appState.allAppStatuses[app]
+                    ?? MenuBarAppStatus(app: app, isInstalled: false, isRunning: false, isPatched: false)
+
+                Menu {
+                    if status.isRunning {
+                        Button {
+                            appState.stopSpecificApp(app)
+                        } label: {
+                            Label("关闭", systemImage: "stop.circle")
                         }
                     }
-                } else {
-                    HStack {
+                    if status.isPatched && !status.isRunning {
+                        Button {
+                            appState.launchSpecificApp(app)
+                        } label: {
+                            Label("启动", systemImage: "play.circle")
+                        }
+                    }
+                    if status.isInstalled {
+                        Button {
+                            appState.patchSpecificApp(app)
+                        } label: {
+                            Label("修复", systemImage: "wrench")
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 8) {
                         Image(systemName: app.iconName)
                             .frame(width: 18)
-                            .foregroundStyle(.gray)
                         Text(app.displayName)
-                            .foregroundStyle(.secondary)
-                        Spacer()
+                        Spacer(minLength: 12)
                         Text(status.statusText)
                             .font(.caption)
-                            .foregroundStyle(.gray)
+                            .foregroundStyle(colorForStatus(status))
                     }
                 }
             }
@@ -154,15 +161,15 @@ struct AntigravityProxyLauncherApp: App {
                 }
             }
 
-            Divider()
-
             Button("退出 Launcher") {
                 NSApplication.shared.terminate(nil)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .frame(minWidth: 240)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .frame(minWidth: 220)
+        // 菜单每次展开都重算一次：否则刚装/刚删的目标要等主窗口刷新才出现
+        .onAppear { appState.refreshAllAppStatuses() }
     }
 
     private func colorForStatus(_ status: MenuBarAppStatus) -> Color {

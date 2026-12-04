@@ -3,10 +3,11 @@ import SwiftUI
 struct ProxySettingsView: View {
     @EnvironmentObject private var appState: LauncherAppState
 
-    @State private var isEditing = false
     @State private var isChecking = false
     @State private var connectivityResult: ProxyProbeResult?
     @State private var fileExists = false
+    @State private var hasUnsavedChanges = false
+    @State private var baseline: ProxyConfig = .default
     private let connectivityService = ProxyConnectivityService()
 
     private var portText: Binding<String> {
@@ -33,119 +34,156 @@ struct ProxySettingsView: View {
                     appState.proxyConfigDraft.mitm = .init(modelRoutingEnabled: newValue)
                 }
                 appState.saveProxyConfig()
+                syncBaseline()
             }
         )
     }
 
+    private var proxyTypeBinding: Binding<String> {
+        Binding(
+            get: {
+                let raw = appState.proxyConfigDraft.proxy.type.lowercased()
+                if raw.contains("http") { return "http" }
+                if raw.contains("socks") { return "socks5" }
+                return raw.isEmpty ? "socks5" : raw
+            },
+            set: { appState.proxyConfigDraft.proxy.type = $0 }
+        )
+    }
+
+    private var isHTTPType: Bool {
+        appState.proxyConfigDraft.proxy.type.lowercased().contains("http")
+    }
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                // Header
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.title2)
-                            .foregroundStyle(.blue)
-                        Text("代理设置")
-                            .font(.title2)
-                            .bold()
+            VStack(alignment: .leading, spacing: LauncherTheme.sectionSpacing) {
+                LauncherPageHeader(
+                    icon: "slider.horizontal.3",
+                    iconColor: .accentColor,
+                    title: "代理设置",
+                    subtitle: "配置上游 SOCKS5 / HTTP 代理节点，所有目标应用共享此配置。",
+                    trailing: {
+                        HStack(spacing: 8) {
+                            StatusDotBadge(
+                                text: connectivityText,
+                                color: connectivityDotColor,
+                                pulsing: isChecking
+                            )
+                            detectButton
+                        }
                     }
-                    Text("配置上游 SOCKS5/HTTP 代理节点，所有目标应用共享此配置。")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .padding(.leading, 32)
-                }
-
-                // Settings card
-                VStack(alignment: .leading, spacing: 16) {
-                    headerView
-                    Divider()
-                    proxySettingsView
-                    Divider()
-                    featuresView
-                    statusView
-                    Divider()
-                    fileInfoView
-                }
-                .padding(20)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.gray.opacity(0.04))
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12)
-                        .stroke(Color.gray.opacity(0.15), lineWidth: 1)
                 )
 
-                Spacer()
+                endpointCard
+
+                featureCard
+
+                fileCard
+
+                if appState.configStatusMessage != nil || appState.configErrorMessage != nil {
+                    statusBanners
+                }
+
+                saveBar
+                    .cardStyle(padding: 14)
+
+                Spacer(minLength: 0)
             }
-            .padding(24)
+            .padding(LauncherTheme.pagePadding)
         }
+        .background(LauncherTheme.canvasBackground)
         .onAppear {
             appState.loadProxyConfigIfNeeded()
+            syncBaseline()
             refreshFileState()
             checkConnectivity()
         }
-        .onChange(of: appState.proxyConfigDraft) { _ in
+        .onChange(of: appState.proxyConfigDraft) { newValue in
             refreshFileState()
+            hasUnsavedChanges = (newValue != baseline)
         }
     }
 
-    // MARK: - Header
+    // MARK: - Endpoint card
 
-    private var headerView: some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(connectivityDotColor)
-                .frame(width: 8, height: 8)
-            Text(connectivityText)
-                .font(.system(size: 13))
-                .foregroundStyle(connectivityTextColor)
-            Spacer()
-            detectButton
-            if isEditing {
-                cancelButton
-                saveButton
-            } else {
-                editButton
+    private var endpointCard: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            SectionCardHeader(
+                icon: "network",
+                iconColor: .blue,
+                title: "上游节点",
+                subtitle: "本地代理客户端（Clash / Mihomo / V2RayN 等）的监听地址"
+            ) {
+                Text(isHTTPType ? "HTTP 代理" : "SOCKS5 代理")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(Color.primary.opacity(0.06), in: Capsule())
             }
-        }
-    }
 
-    // MARK: - Proxy settings
-
-    private var proxySettingsView: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if isEditing {
-                settingRow(label: "类型", width: 72) {
-                    TextField("SOCKS5/HTTP", text: $appState.proxyConfigDraft.proxy.type)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12, design: .monospaced))
+            VStack(spacing: 0) {
+                FormRow(title: "协议类型", subtitle: "决定 SOCKS5 握手方式（HTTP 类型会走 CONNECT）") {
+                    Picker("", selection: proxyTypeBinding) {
+                        Text("SOCKS5").tag("socks5")
+                        Text("HTTP").tag("http")
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 168)
                 }
-                settingRow(label: "主机", width: 72) {
+
+                rowDivider
+
+                FormRow(title: "主机地址", subtitle: "代理客户端所在主机，本机填 127.0.0.1") {
                     TextField("127.0.0.1", text: $appState.proxyConfigDraft.proxy.host)
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(.plain)
                         .font(.system(size: 12, design: .monospaced))
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 168)
                 }
-                settingRow(label: "端口", width: 72) {
+
+                rowDivider
+
+                FormRow(title: "端口", subtitle: "Clash 默认 7890 / 7891，V2RayN 默认 10808 / 10809") {
                     TextField("7897", text: portText)
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(.plain)
                         .font(.system(size: 12, design: .monospaced))
-                        .frame(maxWidth: 100)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 168)
                 }
-            } else {
-                readOnlyRow(label: "类型", value: appState.proxyConfigDraft.proxy.type)
-                readOnlyRow(label: "主机", value: appState.proxyConfigDraft.proxy.host)
-                readOnlyRow(label: "端口", value: String(appState.proxyConfigDraft.proxy.port))
+            }
+            .padding(.horizontal, 14)
+            .background(
+                RoundedRectangle(cornerRadius: LauncherTheme.innerCornerRadius, style: .continuous)
+                    .fill(LauncherTheme.insetBackground)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: LauncherTheme.innerCornerRadius, style: .continuous)
+                    .strokeBorder(LauncherTheme.subtleBorder, lineWidth: 1)
+            )
+
+            if let result = connectivityResult, !result.isOK, let error = result.error {
+                InlineBannerView(style: .danger, message: "连接失败：\(error)")
             }
         }
+        .cardStyle()
     }
 
-    // MARK: - Features
+    // MARK: - Features card
 
-    private var featuresView: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if isEditing {
-                settingRow(label: "日志级别", width: 72) {
+    private var featureCard: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            SectionCardHeader(
+                icon: "cpu",
+                iconColor: .purple,
+                title: "功能与行为",
+                subtitle: "日志详细程度、模型映射开关与 FakeIP 隧道参数"
+            )
+
+            VStack(spacing: 0) {
+                FormRow(title: "日志级别", subtitle: "debug 会记录每次隧道与转译细节，排查问题时使用") {
                     Picker("", selection: $appState.proxyConfigDraft.logLevel) {
                         Text("error").tag("error")
                         Text("warn").tag("warn")
@@ -154,168 +192,184 @@ struct ProxySettingsView: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
+                    .frame(width: 240)
                 }
-                settingRow(label: "模型映射", width: 72) {
-                    Toggle("", isOn: Binding(
-                        get: { appState.proxyConfigDraft.mitm?.modelRoutingEnabled ?? false },
-                        set: { newValue in
-                            if appState.proxyConfigDraft.mitm != nil {
-                                appState.proxyConfigDraft.mitm?.modelRoutingEnabled = newValue
-                            } else {
-                                appState.proxyConfigDraft.mitm = .init(modelRoutingEnabled: newValue)
-                            }
-                        }
-                    ))
-                        .toggleStyle(.switch)
-                        .labelsHidden()
-                }
-                settingRow(label: "FakeIP", width: 72) {
-                    Toggle("", isOn: $appState.proxyConfigDraft.fakeIP.enabled)
-                        .toggleStyle(.switch)
-                        .labelsHidden()
-                }
-                settingRow(label: "CIDR", width: 72) {
-                    TextField("198.18.0.0/15", text: $appState.proxyConfigDraft.fakeIP.cidr)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12, design: .monospaced))
-                        .disabled(!appState.proxyConfigDraft.fakeIP.enabled)
-                }
-            } else {
-                // 模型映射开关直接暴露:切换即保存,无需进入编辑模式
-                settingRow(label: "模型映射", width: 72) {
+
+                rowDivider
+
+                FormRow(title: "模型映射", subtitle: "把 AI 接口请求重定向到本地转译代理，切换立即生效") {
                     Toggle("", isOn: modelRoutingToggleBinding)
                         .toggleStyle(.switch)
+                        .controlSize(.small)
                         .labelsHidden()
                         .help("切换后会自动重启本地网关并生效")
                 }
-                readOnlyRow(label: "日志级别", value: appState.proxyConfigDraft.logLevel)
-                readOnlyRow(label: "FakeIP", value: appState.proxyConfigDraft.fakeIP.enabled ? "开 · \(appState.proxyConfigDraft.fakeIP.cidr)" : "关")
+
+                rowDivider
+
+                FormRow(title: "FakeIP 隧道", subtitle: "用 198.18.0.0/15 段承载域名级隧道，Electron 目标依赖它") {
+                    Toggle("", isOn: $appState.proxyConfigDraft.fakeIP.enabled)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                }
+
+                if appState.proxyConfigDraft.fakeIP.enabled {
+                    rowDivider
+
+                    FormRow(title: "FakeIP 网段", subtitle: "CIDR 形式；与 Clash 的 fake-ip-filter 冲突时需自行调整") {
+                        TextField("198.18.0.0/15", text: $appState.proxyConfigDraft.fakeIP.cidr)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12, design: .monospaced))
+                            .multilineTextAlignment(.trailing)
+                            .frame(width: 168)
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .background(
+                RoundedRectangle(cornerRadius: LauncherTheme.innerCornerRadius, style: .continuous)
+                    .fill(LauncherTheme.insetBackground)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: LauncherTheme.innerCornerRadius, style: .continuous)
+                    .strokeBorder(LauncherTheme.subtleBorder, lineWidth: 1)
+            )
+        }
+        .cardStyle()
+    }
+
+    // MARK: - File card
+
+    private var fileCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SectionCardHeader(
+                icon: "doc.text",
+                iconColor: .secondary,
+                title: "配置文件",
+                subtitle: "保存后会立即重写该文件，并按新配置重启本地网关"
+            ) {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(fileExists ? Color.green : Color.orange)
+                        .frame(width: 6, height: 6)
+                    Text(fileExists ? "已就绪" : "尚未生成")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(fileExists ? Color.green : Color.orange)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Text(FileSystemPaths.userProxyConfigFile.path)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+
+                Spacer(minLength: 8)
+
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(FileSystemPaths.userProxyConfigFile.path, forType: .string)
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                }
+                .iconButtonStyle()
+                .help("复制路径")
+
+                Button {
+                    NSWorkspace.shared.activateFileViewerSelecting([FileSystemPaths.userProxyConfigFile])
+                } label: {
+                    Image(systemName: "arrow.right.to.line.compact")
+                }
+                .iconButtonStyle()
+                .help("在 Finder 中显示")
+            }
+            .innerPanelStyle(padding: 10)
+        }
+        .cardStyle()
+    }
+
+    // MARK: - Status banners
+
+    private var statusBanners: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let msg = appState.configStatusMessage {
+                InlineBannerView(style: .success, message: msg)
+            }
+            if let err = appState.configErrorMessage {
+                InlineBannerView(style: .danger, message: err)
             }
         }
     }
 
-    // MARK: - Status
+    // MARK: - Save bar
 
-    @ViewBuilder
-    private var statusView: some View {
-        if let msg = appState.configStatusMessage {
-            HStack(spacing: 4) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 11)).foregroundStyle(.green)
-                Text(msg).font(.system(size: 12)).foregroundStyle(.green).lineLimit(1)
-            }
-        }
-        if let err = appState.configErrorMessage {
-            HStack(spacing: 4) {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 11)).foregroundStyle(.red)
-                Text(err).font(.system(size: 12)).foregroundStyle(.red).lineLimit(1)
-            }
-        }
-    }
-
-    // MARK: - File info
-
-    private var fileInfoView: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 4) {
-                Image(systemName: fileExists ? "checkmark.circle.fill" : "xmark.circle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(fileExists ? .green : .red)
-                Text(fileExists ? "配置文件存在" : "配置文件不存在")
-                    .font(.system(size: 12))
-                    .foregroundStyle(fileExists ? .green : .red)
-            }
-            Text(FileSystemPaths.userProxyConfigFile.path)
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .lineLimit(1).truncationMode(.middle)
-                .textSelection(.enabled)
-        }
-    }
-
-    // MARK: - Helpers
-
-    private func readOnlyRow(label: String, value: String) -> some View {
-        HStack(spacing: 6) {
-            Text(label)
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .frame(width: 72, alignment: .leading)
-            Text(value)
-                .font(.system(size: 12, design: .monospaced))
-                .foregroundStyle(.primary)
-            Spacer()
-        }
-    }
-
-    private func settingRow<Content: View>(label: String, width: CGFloat, @ViewBuilder content: () -> Content) -> some View {
-        HStack(spacing: 6) {
-            Text(label)
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .frame(width: width, alignment: .leading)
-            content()
-        }
+    private var rowDivider: some View {
+        Divider()
+            .opacity(0.4)
+            .padding(.leading, 2)
     }
 
     // MARK: - Buttons
 
     private var detectButton: some View {
-        Button(action: { checkConnectivity() }) {
+        Button {
+            checkConnectivity()
+        } label: {
             ButtonLabel(
                 icon: isChecking ? "hourglass" : "antenna.radiowaves.left.and.right",
                 text: isChecking ? "检测中" : "检测"
             )
         }
-        .primaryActionStyle()
+        .buttonStyle(ModernActionButtonStyle(variant: .secondary))
         .disabled(isChecking)
     }
 
-    private var editButton: some View {
-        Button(action: { isEditing = true }) {
-            ButtonLabel(icon: "pencil", text: "编辑")
-        }
-        .secondaryActionStyle()
-    }
+    private var saveBar: some View {
+        HStack(spacing: 10) {
+            Button {
+                appState.loadProxyConfig()
+                syncBaseline()
+                hasUnsavedChanges = false
+            } label: {
+                ButtonLabel(icon: "arrow.counterclockwise", text: "恢复已保存")
+            }
+            .secondaryActionStyle()
 
-    private var cancelButton: some View {
-        Button(action: {
-            appState.loadProxyConfig()
-            isEditing = false
-        }) {
-            ButtonLabel(icon: "xmark", text: "取消")
-        }
-        .secondaryActionStyle()
-    }
+            Button {
+                appState.saveProxyConfig()
+                syncBaseline()
+                hasUnsavedChanges = false
+            } label: {
+                ButtonLabel(icon: "square.and.arrow.down", text: "保存并应用")
+            }
+            .primaryActionStyle()
+            .disabled(!hasUnsavedChanges && appState.configErrorMessage == nil)
 
-    private var saveButton: some View {
-        Button(action: {
-            appState.saveProxyConfig()
-            isEditing = false
-        }) {
-            ButtonLabel(icon: "square.and.arrow.down", text: "保存")
+            if hasUnsavedChanges {
+                Text("有未保存的修改")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+                    .transition(.opacity)
+            }
+
+            Spacer()
         }
-        .primaryActionStyle()
+        .animation(.easeInOut(duration: 0.18), value: hasUnsavedChanges)
     }
 
     // MARK: - Connectivity
 
-    private var currentConnectivity: ProxyProbeResult? { connectivityResult }
-
     private var connectivityDotColor: Color {
-        guard let r = currentConnectivity else { return .gray }
+        guard let r = connectivityResult else { return .secondary }
         return r.isOK ? .green : .red
     }
 
     private var connectivityText: String {
-        guard let r = currentConnectivity else { return "未检测" }
-        return r.isOK ? "已连接" : "异常"
-    }
-
-    private var connectivityTextColor: Color {
-        guard let r = currentConnectivity else { return .secondary }
-        return r.isOK ? .green : .red
+        guard let r = connectivityResult else { return "未检测" }
+        return r.isOK ? "已连接" : "连接异常"
     }
 
     private func checkConnectivity() {
@@ -333,5 +387,46 @@ struct ProxySettingsView: View {
 
     private func refreshFileState() {
         fileExists = FileManager.default.fileExists(atPath: FileSystemPaths.userProxyConfigFile.path)
+    }
+
+    private func syncBaseline() {
+        baseline = appState.proxyConfigDraft
+        hasUnsavedChanges = false
+    }
+}
+
+// MARK: - Reusable form row
+
+/// 设置页统一的行：左侧标题 + 说明，右侧控件。
+struct FormRow<Content: View>: View {
+    let title: String
+    var subtitle: String? = nil
+    @ViewBuilder var content: () -> Content
+
+    init(title: String, subtitle: String? = nil, @ViewBuilder content: @escaping () -> Content) {
+        self.title = title
+        self.subtitle = subtitle
+        self.content = content
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 16) {
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.primary)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Spacer(minLength: 12)
+
+            content()
+        }
+        .padding(.vertical, 10)
     }
 }
