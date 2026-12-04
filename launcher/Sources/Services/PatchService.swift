@@ -282,8 +282,17 @@ final class PatchService {
             export DYLD_INSERT_LIBRARIES="$SCRIPT_DIR/libAntigravityTun.dylib"
             export ANTIGRAVITY_CONFIG="$HOME/.config/antigravity/proxy_config.json"
             # Trust MITM proxy CA bundle for Go binaries and Node.js
+            # SSL_CERT_FILE 对 Go 是「替换」语义：残缺的合并包（例如只抽到 login keychain
+            # 里几张用户证书）会让所有真实 HTTPS 报
+            # `x509: certificate signed by unknown authority`——首个命中就是
+            # oauth2.googleapis.com/token。所以必须先确认包里确实是一整套系统根。
             if [ -f "$HOME/.config/antigravity/combined_ca.pem" ]; then
-                export SSL_CERT_FILE="$HOME/.config/antigravity/combined_ca.pem"
+                # grep -c 无匹配时会返回 1 且仍打印 0，不能直接 `|| echo 0`（会拼出 "0\n0"）
+                CA_COUNT=$(grep -c 'BEGIN CERTIFICATE' "$HOME/.config/antigravity/combined_ca.pem" 2>/dev/null | head -n 1)
+                CA_COUNT=${CA_COUNT:-0}
+                if [ "$CA_COUNT" -ge 100 ]; then
+                    export SSL_CERT_FILE="$HOME/.config/antigravity/combined_ca.pem"
+                fi
             fi
             if [ -f "$HOME/.config/antigravity/goproxy_ca.pem" ]; then
                 export NODE_EXTRA_CA_CERTS="$HOME/.config/antigravity/goproxy_ca.pem"
@@ -395,11 +404,41 @@ final class PatchService {
         // 是 hardened runtime 的 Google 签名二进制，DYLD 注入不进去，只认环境变量。
         // 写进 Info.plist 才能保证「从 Dock 直接双击」也带上代理，而不只是经由
         // Launcher 启动时才正常。
-        if FileSystemPaths.activeApp == .antigravity || FileSystemPaths.activeApp == .antigravityIDE {
+        if FileSystemPaths.activeApp.targetType == .appBundle,
+           FileSystemPaths.activeApp.injectsProxyEnvironment {
             launchEnvironment["HTTPS_PROXY"] = "http://127.0.0.1:18081"
             launchEnvironment["HTTP_PROXY"] = "http://127.0.0.1:18081"
             launchEnvironment["NO_PROXY"] = "127.0.0.1,localhost"
-            launchEnvironment["SSL_CERT_FILE"] = FileSystemPaths.combinedCAFile.path
+            // SSL_CERT_FILE 只在合并信任库**确实完整**时才写进 LSEnvironment。
+            //
+            // LSEnvironment 是启动期由 launchd 强制生效的，没有 Launcher 启动路径那种
+            // 「无效就回退系统信任库」的机会：一旦把残缺的 combined_ca.pem（例如只抽到
+            // login keychain 里几张用户证书）写死在这里，Electron 拉起的 Go 组件
+            // （language_server / 内置 agy）会把所有真实 HTTPS 判成
+            // `x509: certificate signed by unknown authority`——首个撞上的正是
+            // oauth2.googleapis.com/token，表现为「升级后无法登录 / 刷新 token 失败」。
+            // 宁可不注入（Go 回退系统信任库，真实 HTTPS 正常，只有被 MITM 的 AI 域名
+            // 拿不到自签 CA），也不要注入一个残缺信任库毒化全部流量。
+            // 修复前先把合并信任库自愈（缺失/残缺就重建），再决定要不要注入。
+            //
+            // 否则会出现这个隐蔽状态：信任库当时残缺 → 这次跳过注入 → 补丁包**永久**
+            // 失去 SSL_CERT_FILE，而之后信任库被修好了也不会自动补回来（Info.plist
+            // 只在修复时写）。实测用户会停在「信任库完整但未注入」的橙色状态里，
+            // 以为已经好了，实际上被网关 MITM 的 AI 域名缺自签 CA。
+            _ = CABundleService.ensure()
+
+            let combinedCAPath = FileSystemPaths.combinedCAFile.path
+            let combinedCount = FileSystemPaths.certificateCount(inFileAt: combinedCAPath)
+            if combinedCount >= FileSystemPaths.minimumSystemRootCount {
+                launchEnvironment["SSL_CERT_FILE"] = combinedCAPath
+            } else {
+                PatchLogWriter.append(
+                    "⚠️ 跳过 SSL_CERT_FILE 注入：combined_ca.pem 只有 \(combinedCount) 张证书"
+                    + "（门槛 \(FileSystemPaths.minimumSystemRootCount)），注入会破坏全部真实 HTTPS；"
+                    + "请先在 Launcher 里启动一次以重建合并信任库"
+                )
+            }
+            // NODE_EXTRA_CA_CERTS 是**追加**语义，指向单张自签 CA 永远安全。
             launchEnvironment["NODE_EXTRA_CA_CERTS"] = FileSystemPaths.goproxyCAFile.path
         }
 

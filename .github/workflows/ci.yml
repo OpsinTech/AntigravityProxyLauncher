@@ -62,6 +62,18 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             build
 
+  # 管道死锁回归护栏：外部命令必须走 launcher/Sources/Utilities/CommandRunner.swift。
+  # 手写 Process + Pipe 且先 waitUntilExit 再读管道，在输出 >64KB 时会父子互锁；
+  # 这条 bug 曾让系统根证书抽取（~400KB）永久卡死，进而写坏 combined_ca.pem，
+  # 用户侧表现为 oauth2 token 请求 x509: certificate signed by unknown authority。
+  pipe-guard:
+    name: Process/Pipe Guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Process/Pipe usage
+        run: ./launcher/scripts/check_process_pipe.sh
+
   # C++ dylib build check. The checked-in project uses Xcode project format 77.
   cpp-build:
     name: C++ Build

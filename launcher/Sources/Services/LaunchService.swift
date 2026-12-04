@@ -23,6 +23,7 @@ final class LaunchService {
     private var activeAppPID: pid_t?
     var onAppTerminated: (() -> Void)?
 
+
     init() {
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
@@ -151,13 +152,14 @@ final class LaunchService {
 
     // MARK: - Combined CA bundle management
 
-    /// Validate a combined CA bundle: must exist and contain at least 2 certificates
-    /// (the system roots plus the goproxy CA). A stale/partial bundle that only contains
-    /// the goproxy CA must never be trusted.
+    /// 校验合并信任库：必须真的含有一整套系统根证书，而不只是「两张证书」。
+    ///
+    /// 绝不能再用 `count >= 2` 判断：一个「login keychain 里两张用户证书 + goproxy CA」的
+    /// 残缺包同样满足 >= 2，一旦被 `SSL_CERT_FILE` 指向，Go 组件会把所有真实 HTTPS 判成
+    /// `x509: certificate signed by unknown authority`（首个命中就是
+    /// `oauth2.googleapis.com/token`）。门槛对齐 Apple 系统根的实数量级。
     private func combinedBundleIsValid(_ path: String) -> Bool {
-        guard let content = try? String(contentsOfFile: path, encoding: .utf8) else { return false }
-        let count = content.components(separatedBy: "-----BEGIN CERTIFICATE-----").count - 1
-        return count >= 2
+        FileSystemPaths.certificateCount(inFileAt: path) >= FileSystemPaths.minimumSystemRootCount
     }
 
     /// Ensure a valid combined CA bundle (system root CAs + goproxy CA) exists.
@@ -173,109 +175,9 @@ final class LaunchService {
     ///
     /// Every resolution step is logged so field issues can be diagnosed from the Launcher log
     /// (which source supplied the roots, how many certs, and whether the bundle is valid).
+    /// 确保合并信任库完整；细节与"绝不注入残缺包"的约束都在 CABundleService.ensure()。
     private func ensureCombinedCABundle() -> String? {
-        let caCertPath = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config/antigravity/goproxy_ca.pem").path
-        let combinedCAPath = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config/antigravity/combined_ca.pem").path
-
-        // Only regenerate when the bundle is missing or invalid. We never reuse a partial bundle
-        // just because its mtime is newer than the goproxy CA.
-        let needRegen = !FileManager.default.fileExists(atPath: combinedCAPath)
-            || !combinedBundleIsValid(combinedCAPath)
-        if needRegen {
-            log.info("[Launch] Combined CA bundle missing or invalid; (re)generating (path=\(combinedCAPath))")
-        }
-
-        if needRegen, let goproxyCA = try? String(contentsOfFile: caCertPath, encoding: .utf8) {
-            // Collect system root CAs from as many sources as possible, in priority order:
-            //   1. /etc/ssl/cert.pem            (Homebrew / Xcode CLT; absent on clean Macs)
-            //   2. System keychain roots        (every macOS, clean or otherwise)
-            //   3. Login keychain roots         (user-installed / enterprise roots)
-            var systemRoots = ""
-            var source = "none"
-
-            if let systemCA = try? String(contentsOfFile: "/etc/ssl/cert.pem", encoding: .utf8),
-               !systemCA.isEmpty {
-                systemRoots = systemCA
-                source = "/etc/ssl/cert.pem"
-            } else {
-                log.info("[Launch] /etc/ssl/cert.pem unavailable (no Xcode CLT/Homebrew); falling back to keychain")
-                // Run security directly (not via CommandRunner, which throws on non-zero exit) so a
-                // non-zero status does not silently abort root extraction.
-                systemRoots = runSecurityFindCerts(keychain: "/System/Library/Keychains/SystemRootCertificates.keychain")
-                if !systemRoots.isEmpty {
-                    source = "SystemRootCertificates.keychain"
-                }
-            }
-
-            // Supplement (or fall back to) the login keychain for user/enterprise-installed roots.
-            if systemRoots.isEmpty {
-                let loginRoots = runSecurityFindCerts(keychain: "\(NSHomeDirectory())/Library/Keychains/login.keychain-db")
-                if !loginRoots.isEmpty {
-                    systemRoots = loginRoots
-                    source = "login.keychain-db"
-                }
-            } else {
-                let loginRoots = runSecurityFindCerts(keychain: "\(NSHomeDirectory())/Library/Keychains/login.keychain-db")
-                if !loginRoots.isEmpty {
-                    systemRoots += "\n" + loginRoots
-                    source += " + login.keychain-db"
-                }
-            }
-
-            let rootCount = systemRoots.components(separatedBy: "-----BEGIN CERTIFICATE-----").count - 1
-            log.info("[Launch] System root CAs obtained: source=\(source) count=\(rootCount)")
-
-            if !systemRoots.isEmpty {
-                let combined = systemRoots + "\n" + goproxyCA
-                do {
-                    try combined.write(toFile: combinedCAPath, atomically: true, encoding: .utf8)
-                    log.info("[Launch] Combined CA bundle written (path=\(combinedCAPath))")
-                } catch {
-                    log.error("[Launch] Failed to write combined CA bundle: \(error.localizedDescription)")
-                }
-            } else {
-                // No system roots obtainable — do NOT write a goproxy-only bundle. See note above.
-                log.error("[Launch] Could not obtain system root CAs from any source; SSL_CERT_FILE left unset so Go uses the OS trust store")
-            }
-        }
-
-        // Inject SSL_CERT_FILE only when we have a VALID combined bundle. Otherwise leave it unset
-        // so Go verifies against the system store.
-        if combinedBundleIsValid(combinedCAPath) {
-            log.info("[Launch] SSL_CERT_FILE -> \(combinedCAPath)")
-            return combinedCAPath
-        } else {
-            log.warning("[Launch] No valid combined CA bundle; SSL_CERT_FILE left unset (Go uses OS trust store)")
-            return nil
-        }
-    }
-
-    /// Run `security find-certificate -a -p <keychain>` and return its PEM output.
-    /// Uses Process directly so a non-zero exit does not throw (unlike CommandRunner).
-    private func runSecurityFindCerts(keychain: String) -> String {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        process.arguments = ["find-certificate", "-a", "-p", keychain]
-        let stdout = Pipe()
-        let stderr = Pipe()
-        process.standardOutput = stdout
-        process.standardError = stderr
-        do {
-            try process.run()
-            process.waitUntilExit()
-        } catch {
-            log.error("[Launch] security find-certificate failed for \(keychain): \(error.localizedDescription)")
-            return ""
-        }
-        if process.terminationStatus != 0 {
-            let msg = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            log.error("[Launch] security find-certificate exited \(process.terminationStatus) for \(keychain)\(msg.isEmpty ? "" : ": \(msg)")")
-            return ""
-        }
-        return String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        CABundleService.ensure()
     }
 
     /// 清理应用的隔离属性，避免每次启动都需要输入密码
@@ -453,11 +355,10 @@ final class LaunchService {
 
     private func requestGracefulQuit(bundleIdentifier: String) {
         let script = "tell application id \"\(bundleIdentifier)\" to quit"
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", script]
-        try? process.run()
-        process.waitUntilExit()
+        // 这里不读管道（不会撞缓冲死锁），但 osascript 会**同步等待**目标应用响应 quit：
+        // 应用卡死或无响应时这行会一直挂住，把整个「停止」流程拖死。
+        // 统一走 CommandRunner 拿 15s 超时，超时后由调用方的强杀逻辑收尾。
+        _ = CommandRunner.captureIfAvailable("/usr/bin/osascript", ["-e", script], timeout: 15)
     }
 
     // MARK: - CLI process management
@@ -467,27 +368,22 @@ final class LaunchService {
 
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
             DispatchQueue.global(qos: .userInitiated).async {
-                let process = Process()
-                process.executableURL = FileSystemPaths.patchedCLIWrapper
-                process.arguments = FileSystemPaths.activeApp.cliVersionArgs
-
                 var env = ProcessInfo.processInfo.environment
                 env.removeValue(forKey: "DYLD_INSERT_LIBRARIES")
                 env.removeValue(forKey: "ANTIGRAVITY_CONFIG")
-                process.environment = env
 
-                let pipe = Pipe()
-                process.standardOutput = pipe
-                process.standardError = pipe
-
+                // 走 CommandRunner：并发排空管道（CLI 失败时常把整个 stderr 栈打出来，
+                // 先 waitUntilExit 再读会撞 64KB 管道上限而死锁），并带 60s 超时兜底。
                 do {
-                    try process.run()
-                    process.waitUntilExit()
+                    let result = try CommandRunner.capture(
+                        FileSystemPaths.patchedCLIWrapper.path,
+                        FileSystemPaths.activeApp.cliVersionArgs,
+                        timeout: 60,
+                        environment: env
+                    )
+                    let output = (result.stdout + result.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
 
-                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                    let output = (String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-
-                    if process.terminationStatus == 0 {
+                    if result.status == 0 {
                         continuation.resume(returning: output)
                     } else {
                         continuation.resume(throwing: LaunchError.cliSmokeTestFailed(output))
