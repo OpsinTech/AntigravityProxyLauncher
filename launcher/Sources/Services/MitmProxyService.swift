@@ -148,28 +148,17 @@ final class MitmProxyService {
 
     // MARK: - launchctl
 
+    /// `launchctl print` 的输出可能有几十 KB 且随环境变化，统一走 CommandRunner：
+    /// 并发排空管道（避免 >64KB 时父子互锁）+ 15s 超时（launchd 卡住时不拖死 Launcher）。
     @discardableResult
     private func runLaunchctl(_ args: [String]) -> String? {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        p.arguments = args
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = FileHandle.nullDevice
-        do { try p.run() } catch { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return String(data: data, encoding: .utf8)
+        CommandRunner.captureIfAvailable("/bin/launchctl", args, timeout: 15)?.stdout
     }
 
     private func runLaunchctlExitStatus(_ args: [String]) -> Int32 {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        p.arguments = args
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        do { try p.run() } catch { return -1 }
-        p.waitUntilExit()
-        return p.terminationStatus
+        guard let result = CommandRunner.captureIfAvailable("/bin/launchctl", args, timeout: 15) else {
+            return -1
+        }
+        return result.status
     }
 }

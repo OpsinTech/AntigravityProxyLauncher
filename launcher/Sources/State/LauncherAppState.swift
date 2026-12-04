@@ -23,6 +23,23 @@ struct MenuBarAppStatus {
     }
 }
 
+/// 一次性、自动消失的全局提示。
+///
+/// 重启网关、保存路由这类动作过去只把结果写进日志：点完按钮界面没有任何变化，
+/// 用户只能去翻日志才知道成功还是失败。需要"点完就知道结果"的动作统一走这里，
+/// 由 `LauncherToastOverlay` 在窗口底部渲染。
+struct LauncherToast: Identifiable, Equatable {
+    enum Kind: Equatable {
+        case success
+        case info
+        case failure
+    }
+
+    let id = UUID()
+    let kind: Kind
+    let message: String
+}
+
 @MainActor
 final class LauncherAppState: ObservableObject {
     @Published var selectedTab: LauncherTab = .overview
@@ -39,6 +56,10 @@ final class LauncherAppState: ObservableObject {
     @Published var configStatusMessage: String?
     @Published var configErrorMessage: String?
     @Published var modelRoutingErrorMessage: String?
+    /// 当前显示的全局提示；nil 表示没有提示。
+    @Published var toast: LauncherToast?
+    private var toastTask: Task<Void, Never>?
+
     @Published var modelRoutingConfig: ModelRoutingConfig = .default
     private var hasLoadedModelRoutingConfigs = false
     private let modelRoutingService = ModelRoutingService()
@@ -51,6 +72,11 @@ final class LauncherAppState: ObservableObject {
     @Published var releaseUpdateErrorMessage: String?
 
     @Published var allAppStatuses: [TargetApp: MenuBarAppStatus] = [:]
+
+    /// 合并信任库（combined_ca.pem）的健康状态。
+    /// 旧版本可能把坏路径烤进补丁包的 Info.plist / CLI wrapper，
+    /// 这种状态只能靠「重新修复」消除，所以必须在首页主动提示。
+    @Published var caBundleStatus: CABundleStatus?
 
     @Published var selectedApp: TargetApp = .antigravity {
         didSet {
@@ -95,12 +121,31 @@ final class LauncherAppState: ObservableObject {
     private let proxyConfigService = ProxyConfigService()
     private let settingsService = AppSettingsService()
     private let patchedAppHealthService = PatchedAppHealthService()
+    private let caBundleService = CABundleService()
     private let releaseUpdateService = ReleaseUpdateService()
 
     func refresh() {
         loadProxyConfig()
         loadModelRoutingConfigs()
         loadSettings()
+        refreshStatusOnly()
+    }
+
+    /// 只重算「会随磁盘 / 进程变化」的状态，**不碰用户正在编辑的配置草稿**。
+    ///
+    /// 每个操作按钮（修复 / 启动 / 关闭 / 清理）执行结束后都会调用它，让界面自己
+    /// 回到真实状态，而不是要用户手动点右上角刷新：
+    ///  - 修复结束 → 补丁包与 `Info.plist` 变了，证书提示必须重算；
+    ///  - 启动结束 → 启动路径会重建合并信任库，证书张数/来源也变了；
+    ///  - 关闭/清理结束 → 补丁包可能被删，健康状态要重判。
+    ///
+    /// 之所以不在动作后直接调 `refresh()`：那条路径会 `loadSettings()` / `loadProxyConfig()`
+    /// 用磁盘值覆盖 `settingsDraft` / `proxyConfigDraft`，用户没保存的编辑会被静默丢掉。
+    ///
+    /// - Parameter preservingError: 为 true 时，如果当前状态是操作刚写下的错误详情，
+    ///   就不覆盖它（错误信息比"重新探测出来的状态"对用户更有用）。
+    func refreshStatusOnly(preservingError: Bool = true) {
+        caBundleStatus = caBundleService.inspect()
         refreshAllAppStatuses()
 
         guard let app = appDetectionService.detectInstalledTargetApp() else {
@@ -111,16 +156,20 @@ final class LauncherAppState: ObservableObject {
 
         appInfo = app
 
+        let newStatus: AppStatus
         switch patchedAppHealthService.evaluate(targetVersion: app.version) {
-            case .missing:
-                status = .patchedAppMissing
-            case .ready:
-                status = launchService.isPatchedAppRunning() ? .running : .patchedReady
-            case .outdated:
-                status = .patchedAppOutdated
-            case .repairRequired(let message):
-                status = .repairRequired(message)
+        case .missing:
+            newStatus = .patchedAppMissing
+        case .ready:
+            newStatus = launchService.isPatchedAppRunning() ? .running : .patchedReady
+        case .outdated:
+            newStatus = .patchedAppOutdated
+        case .repairRequired(let message):
+            newStatus = .repairRequired(message)
         }
+
+        if preservingError, case .error = status { return }
+        status = newStatus
     }
 
     func launchSpecificApp(_ app: TargetApp) {
@@ -222,6 +271,8 @@ final class LauncherAppState: ObservableObject {
                         self.status = .running
                     }
                     self.isRunningWorkflow = false
+                    // 启动路径会重建合并信任库（ensure），证书状态必须重算
+                    self.refreshStatusOnly()
                 }
             } catch {
                 await MainActor.run {
@@ -229,6 +280,7 @@ final class LauncherAppState: ObservableObject {
                     LauncherLogger.error("Direct launch failed: \(error)")
                     self.status = .error("\(isCLI ? "验证" : "启动")失败: \(error.localizedDescription)")
                     self.isRunningWorkflow = false
+                    self.refreshStatusOnly()   // preservingError: 保留上面的错误详情
                 }
             }
         }
@@ -262,7 +314,7 @@ final class LauncherAppState: ObservableObject {
             await MainActor.run {
                 self.appendLog("修复版已关闭")
                 self.isRunningWorkflow = false
-                self.refresh()
+                self.refreshStatusOnly()
             }
         }
     }
@@ -370,7 +422,7 @@ final class LauncherAppState: ObservableObject {
                 await MainActor.run {
                     self.appendLog("环境清理流程执行完毕！")
                     self.isRunningWorkflow = false
-                    self.refresh()
+                    self.refreshStatusOnly()
                 }
             } catch {
                 await MainActor.run {
@@ -441,14 +493,27 @@ final class LauncherAppState: ObservableObject {
             configStatusMessage = "配置已保存"
             configErrorMessage = nil
             appendLog("代理配置已保存: \(result.userConfigPath)")
+            showToast("代理配置已保存", kind: .success)
             // The Go gateway pins its upstream endpoint and routing mode at
             // launch, so saved changes only take effect after a restart. Do it
             // now instead of leaving the process dialing a dead port (every
             // request then fails as "502 Upstream error").
             ProxyManager.shared.restartIfRuntimeConfigChanged(to: proxyConfigDraft)
+            // 上游端点/路由模式只在启动时读取，保存后必须重启才生效；结果同样要
+            // 让用户看得见，而不是只能去翻日志。
+            showToast("正在按新配置重启网关…", kind: .info, duration: 4)
+            ProxyManager.shared.awaitGatewayHealth(timeout: 12) { [weak self] healthy in
+                guard let self else { return }
+                if healthy {
+                    self.showToast("网关已按新配置重启并可用", kind: .success)
+                } else {
+                    self.showToast("网关重启后 18081 无响应，请到偏好设置手动重启", kind: .failure)
+                }
+            }
         } catch {
             configErrorMessage = "保存配置失败: \(error.localizedDescription)"
             appendLog("保存代理配置失败: \(error.localizedDescription)")
+            showToast("代理配置保存失败：\(error.localizedDescription)", kind: .failure)
         }
     }
 
@@ -494,11 +559,13 @@ final class LauncherAppState: ObservableObject {
             settingsStatusMessage = "设置已保存"
             settingsErrorMessage = nil
             appendLog("设置已保存: \(FileSystemPaths.settingsFile.path)")
+            showToast("设置已保存", kind: .success)
             checkLauncherUpdates(manual: false)
         } catch {
             settingsErrorMessage = "保存设置失败: \(error.localizedDescription)"
             settingsStatusMessage = nil
             appendLog("保存设置失败: \(error.localizedDescription)")
+            showToast("设置保存失败：\(error.localizedDescription)", kind: .failure)
         }
     }
 
@@ -736,6 +803,9 @@ final class LauncherAppState: ObservableObject {
         }
 
         isRunningWorkflow = false
+        // 修复会重写补丁包与 Info.plist（SSL_CERT_FILE 有无可能变化），必须重算证书状态。
+        // 失败时 preservingError 会让上面的错误详情留在界面上。
+        refreshStatusOnly()
     }
 
     private func runBlocking<T>(_ operation: @escaping () throws -> T) async throws -> T {
@@ -828,4 +898,30 @@ final class LauncherAppState: ObservableObject {
 
         return "0.1.0-dev"
     }
+    // MARK: - Transient toast
+
+    /// 显示一条自动消失的全局提示。
+    /// - Parameters:
+    ///   - message: 面向用户的一行结论。
+    ///   - kind: 成功/信息/失败，决定图标与颜色。
+    ///   - duration: 停留秒数；失败提示默认留久一点。
+    func showToast(_ message: String, kind: LauncherToast.Kind = .info, duration: TimeInterval? = nil) {
+        toastTask?.cancel()
+        let shown = LauncherToast(kind: kind, message: message)
+        toast = shown
+        let seconds = duration ?? (kind == .failure ? 9 : 6)
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.toast?.id == shown.id else { return }
+            self.toast = nil
+        }
+    }
+
+    /// 立即收起当前提示。
+    func dismissToast() {
+        toastTask?.cancel()
+        toastTask = nil
+        toast = nil
+    }
+
 }

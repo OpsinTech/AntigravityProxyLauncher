@@ -74,32 +74,21 @@ final class SNIRedirectService {
 
     /// 443 是否有监听者。`byUs == true` 时要求监听者确实是我们的守护进程。
     static func isPortListening(byUs: Bool) -> Bool {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-        p.arguments = ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN"]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = FileHandle.nullDevice
-        do { try p.run() } catch { return false }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        let out = String(data: data, encoding: .utf8) ?? ""
+        // lsof 在系统套接字多的时候输出可以超过管道缓冲；统一走 CommandRunner
+        // （并发排空 + 10s 超时），避免状态探测把 UI 挂死。
+        guard let result = CommandRunner.captureIfAvailable(
+            "/usr/sbin/lsof",
+            ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN"],
+            timeout: 10
+        ) else { return false }
+        let out = result.stdout
         if out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
         return byUs ? out.contains("sni_redirect") || out.contains(helperName) : true
     }
 
     /// 守护进程是否处于 launchd 的 running 状态。
     static func isDaemonRunning() -> Bool {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        p.arguments = ["print", "system/\(label)"]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = FileHandle.nullDevice
-        do { try p.run() } catch { return false }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        let out = String(data: data, encoding: .utf8) ?? ""
+        let out = CommandRunner.captureIfAvailable("/bin/launchctl", ["print", "system/\(label)"], timeout: 10)?.stdout ?? ""
         return out.contains("state = running")
     }
 
@@ -232,24 +221,28 @@ final class SNIRedirectService {
         try script.write(to: tmp, atomically: true, encoding: .utf8)
         defer { try? FileManager.default.removeItem(at: tmp) }
 
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         // 路径先按 AppleScript 字符串转义（反斜杠、双引号），再用 shell 单引号包裹，
         // 这样路径里的 $、反引号、空格都不会在 root 权限下被解释。
         let appleScriptSafe = tmp.path
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
-        p.arguments = ["-e", "do shell script \"sh '\(appleScriptSafe)'\" with administrator privileges"]
-        let errPipe = Pipe()
-        p.standardError = errPipe
-        p.standardOutput = Pipe()
-        try p.run()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        guard p.terminationStatus == 0 else {
-            let msg = String(data: errData, encoding: .utf8) ?? ""
+
+        // 超时给得很宽（900s）：这里在等用户输入管理员密码，不能半路杀掉；
+        // 但万一授权面板被系统吞掉，也不至于让安装流程永久悬挂。
+        let result: CommandResult
+        do {
+            result = try CommandRunner.capture(
+                "/usr/bin/osascript",
+                ["-e", "do shell script \"sh '\(appleScriptSafe)'\" with administrator privileges"],
+                timeout: 900
+            )
+        } catch {
+            throw InstallError(message: "管理员授权失败或安装被取消: \(error.localizedDescription)")
+        }
+        guard result.status == 0 else {
+            let msg = result.stderr
             let detail = msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? "退出码 \(p.terminationStatus)" : msg
+                ? "退出码 \(result.status)" : msg
             throw InstallError(message: "管理员授权失败或安装被取消: \(detail)")
         }
     }

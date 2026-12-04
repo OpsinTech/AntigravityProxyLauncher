@@ -124,7 +124,7 @@ enum FileSystemPaths {
                 .appendingPathComponent("Library/Application Support/Antigravity IDE", isDirectory: true)
         case .gemini:
             return appSupportRoot.appendingPathComponent("Config", isDirectory: true)
-        case .agy, .claudeCode, .codex:
+        case .agy, .codex:
             return FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent(".config/antigravity", isDirectory: true)
         }
@@ -142,6 +142,26 @@ enum FileSystemPaths {
     static var combinedCAFile: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config/antigravity/combined_ca.pem")
+    }
+
+    /// 合并信任库最少应包含的证书数量门槛。
+    ///
+    /// Apple 自带的系统根约 170 张；一旦明显低于这个量级，说明抓到的只是
+    /// `login.keychain-db` 里用户自己的那几张证书（企业根、开发自签、装过的中间证书），
+    /// 把它当信任库会**毒化全部真实 HTTPS**：Go 组件第一个撞上的就是
+    /// `oauth2.googleapis.com/token` → `x509: certificate signed by unknown authority`。
+    /// 旧实现只判断「证书数 >= 2」，一个「用户证书 + goproxy CA」的残缺包也能通过。
+    static let minimumSystemRootCount = 100
+
+    /// 统计 PEM 文本里的证书张数
+    static func certificateCount(inPEM text: String) -> Int {
+        text.components(separatedBy: "-----BEGIN CERTIFICATE-----").count - 1
+    }
+
+    /// 统计 PEM 文件里的证书张数（文件不存在 / 不可读返回 0）
+    static func certificateCount(inFileAt path: String) -> Int {
+        guard let content = try? String(contentsOfFile: path, encoding: .utf8) else { return 0 }
+        return certificateCount(inPEM: content)
     }
 
     static var userProxyConfigFile: URL {

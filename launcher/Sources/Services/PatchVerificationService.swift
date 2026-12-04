@@ -122,7 +122,7 @@ struct PatchVerificationService {
                         stderr: result.stderr
                     )
                 )
-            case .executableNotFound, .commandFailed:
+            case .executableNotFound, .commandFailed, .timedOut:
                 throw PatchVerificationError.codeSignVerifyFailed(
                     .init(
                         command: commandText,
@@ -182,7 +182,7 @@ struct PatchVerificationService {
                         stderr: result.stderr
                     )
                 )
-            case .executableNotFound, .commandFailed:
+            case .executableNotFound, .commandFailed, .timedOut:
                 throw PatchVerificationError.codeSignVerifyFailed(
                     .init(
                         command: commandText,

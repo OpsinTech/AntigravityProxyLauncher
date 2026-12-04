@@ -441,11 +441,65 @@ class ProxyManager {
         return .stopped
     }
 
+    /// 手动重启的三种结果。UI 需要区分它们，否则"点了没反应"和"重启失败"看起来一样。
+    enum GatewayRestartOutcome {
+        /// 网关已在启动流程中，本次点击被忽略。
+        case alreadyStarting
+        /// 重启完成且端口已开始监听。
+        case healthy
+        /// 重启流程跑完但健康检查始终失败。
+        case unhealthy
+    }
+
     /// 手动重启网关：停掉当前进程并按最新设置重新拉起。
     /// 网关是应用的固定组成部分，用户只需要这一个手动动作。
     func restartGatewayManually() {
         isIntentionalStop = false
         restartProxy(reason: "manual restart by user", completion: nil)
+    }
+
+    /// 手动重启网关并在网关真正可用后回报结果。
+    ///
+    /// `restartProxy` 的 completion 只代表"新进程已拉起"，不代表端口已监听，
+    /// 所以这里再轮询健康检查。设置页用它把"重启成功/失败"显示出来，
+    /// 不再让用户只能去翻日志。
+    func restartGatewayManually(reporting completion: @escaping (GatewayRestartOutcome) -> Void) {
+        isIntentionalStop = false
+        guard !isStarting else {
+            completion(.alreadyStarting)
+            return
+        }
+
+        // restartProxy 在 isTerminating 等分支会直接返回而不调用 completion。
+        // UI 用一个"只回报一次"的兜底闭包，避免按钮永远停在"重启中…"。
+        let reported = ReportedOnce(completion)
+        restartProxy(reason: "manual restart by user") { [weak self] in
+            guard let self else { return }
+            self.awaitGatewayHealth(timeout: 12) { healthy in
+                reported.call(healthy ? .healthy : .unhealthy)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) {
+            reported.call(.unhealthy)
+        }
+    }
+
+    /// 轮询网关端口直到开始监听或超时；回调在主队列。
+    func awaitGatewayHealth(timeout: TimeInterval, completion: @escaping (Bool) -> Void) {
+        let deadline = Date().addingTimeInterval(max(timeout, 0.5))
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            var healthy = false
+            while true {
+                if self.isProxyRunning() || self.healthCheck() {
+                    healthy = true
+                    break
+                }
+                if Date() >= deadline { break }
+                Thread.sleep(forTimeInterval: 0.3)
+            }
+            DispatchQueue.main.async { completion(healthy) }
+        }
     }
 
     /// 让网关在不重启进程的前提下重新加载模型路由配置（SIGHUP 热重载）。
@@ -559,5 +613,27 @@ class ProxyManager {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
             self?.verifyProxyHealth(retries: retries - 1, expected: expected)
         }
+    }
+}
+
+/// 保证一次重启只回报一次结果：正常路径与超时兜底谁先到就算谁。
+private final class ReportedOnce {
+    private var done = false
+    private let lock = NSLock()
+    private let body: (ProxyManager.GatewayRestartOutcome) -> Void
+
+    init(_ body: @escaping (ProxyManager.GatewayRestartOutcome) -> Void) {
+        self.body = body
+    }
+
+    func call(_ outcome: ProxyManager.GatewayRestartOutcome) {
+        lock.lock()
+        if done {
+            lock.unlock()
+            return
+        }
+        done = true
+        lock.unlock()
+        DispatchQueue.main.async { self.body(outcome) }
     }
 }

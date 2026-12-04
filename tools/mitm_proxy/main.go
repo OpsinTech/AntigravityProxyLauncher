@@ -167,6 +167,11 @@ func main() {
 	// Create proxy server
 	proxy := goproxy.NewProxyHttpServer()
 	proxy.Verbose = false
+	// goproxy defaults its own Logger to log.New(os.Stderr, ...), which bypasses
+	// log.SetOutput above: every WARN (e.g. "Cannot write response from mitm'd
+	// client: unexpected EOF", i.e. a stream the upstream truncated mid-flight)
+	// used to reach only stderr and never ~/.config/antigravity/mitm_proxy.log.
+	proxy.Logger = log.Default()
 
 	configureOutbound(proxy)
 
@@ -205,6 +210,10 @@ func main() {
 			// No handler matched, pass through
 			return r, nil
 		})
+
+	// 必须注册在上面的业务 handler 之后：goproxy 命中 handler 就停止遍历，
+	// 所以这里只会看到「真正交给 goproxy 转发」的请求，正好是需要归因的那批。
+	installUpstreamObservation(proxy, upstreamResponseHeaderTimeout)
 
 	// Read port from env or default
 	port := os.Getenv("MITM_PROXY_PORT")
@@ -271,7 +280,9 @@ func configureOutbound(proxy *goproxy.ProxyHttpServer) {
 		return
 	}
 
-	http.DefaultTransport = transport
+	// provider / handler 走 http.DefaultTransport：这些请求我们自己发起，
+	// 可以直接套一层 RoundTripper 观测（goproxy 的 Tr 字段是具体类型，包不了）。
+	http.DefaultTransport = newObservingTransport(transport, upstreamResponseHeaderTimeout)
 	proxy.Tr = transport
 
 	// goproxy tunnels non-MITM CONNECT traffic itself; http.Transport.Proxy is
@@ -328,6 +339,7 @@ func applyRoutingConfig(pr *provider.Registry, ptr *atomic.Pointer[config.Routin
 func runPassthroughOnly() {
 	proxy := goproxy.NewProxyHttpServer()
 	proxy.Verbose = false
+	proxy.Logger = log.Default()
 
 	configureOutbound(proxy)
 

@@ -10,7 +10,6 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
     case antigravityIDE
     case gemini
     case agy
-    case claudeCode
     case codex
 
     var id: String { self.rawValue }
@@ -18,7 +17,7 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
     var targetType: TargetType {
         switch self {
         case .antigravity, .antigravityIDE, .gemini: return .appBundle
-        case .agy, .claudeCode, .codex: return .cliBinary
+        case .agy, .codex: return .cliBinary
         }
     }
 
@@ -28,18 +27,15 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         case .antigravityIDE: return "ANTIGRAVITY_IDE"
         case .gemini: return "GEMINI"
         case .agy: return "CLI"
-        case .claudeCode: return "CLAUDE_CODE"
         case .codex: return "CODEX"
         }
     }
 
     /// Source type for model routing categorization.
     /// - "google": Google-ecosystem apps (Antigravity, Antigravity IDE, Gemini, Agy)
-    /// - "anthropic": Claude Code (Anthropic ecosystem)
     /// - nil: not yet supported (Codex)
     var sourceType: String? {
         switch self {
-        case .claudeCode: return "anthropic"
         case .codex: return nil
         case .gemini, .antigravity, .antigravityIDE, .agy: return "google"
         }
@@ -51,7 +47,6 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         case .antigravityIDE: return "macwindow.badge.plus"
         case .gemini: return "sparkles"
         case .agy: return "terminal.fill"
-        case .claudeCode: return "hammer.fill"
         case .codex: return "cube.fill"
         }
     }
@@ -62,7 +57,6 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         case .antigravityIDE: return "Antigravity IDE"
         case .gemini: return "Gemini"
         case .agy: return "Agy CLI"
-        case .claudeCode: return "Claude Code"
         case .codex: return "Codex"
         }
     }
@@ -72,7 +66,7 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         case .antigravity: return "com.google.antigravity"
         case .antigravityIDE: return "com.google.antigravity-ide"
         case .gemini: return "com.google.GeminiMacOS"
-        case .agy, .claudeCode, .codex: return ""
+        case .agy, .codex: return ""
         }
     }
 
@@ -82,8 +76,25 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         case .antigravityIDE: return "/Applications/Antigravity IDE.app"
         case .gemini: return "/Applications/Gemini.app"
         case .agy: return "~/.local/bin/agy"
-        case .claudeCode: return "~/.local/bin/claude"
         case .codex: return "~/.local/bin/codex"
+        }
+    }
+
+    /// 是否通过代理环境变量把流量导到 MITM 网关（进而需要 `SSL_CERT_FILE`）。
+    ///
+    /// 这是"补丁里该不该出现 SSL_CERT_FILE"的**唯一**判据，PatchService 与证书状态
+    /// 判定必须共用它，否则会出现「状态说没注入、其实这个目标本来就不注入」的误报：
+    /// Gemini 走的是 dylib 内联拦截，不经过 18081 的 MITM 网关，所以从来不需要这个变量。
+    var injectsProxyEnvironment: Bool {
+        switch self {
+        case .antigravity, .antigravityIDE:
+            // Electron 拉起的 Go 组件（language_server / 内置 agy）注入不进去，只认环境变量
+            return true
+        case .agy, .codex:
+            // CLI wrapper 里带条件 export
+            return true
+        case .gemini:
+            return false
         }
     }
 
@@ -93,7 +104,6 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         case .antigravityIDE: return "Antigravity IDE_Unlocked.app"
         case .gemini: return "Gemini_Unlocked.app"
         case .agy: return "agy"
-        case .claudeCode: return "claude"
         case .codex: return "codex"
         }
     }
@@ -108,7 +118,7 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         // Only the Electron targets may receive these flags.
         case .antigravity, .antigravityIDE:
             return ["--use-mock-keychain", "--password-store=basic"]
-        case .gemini, .agy, .claudeCode, .codex:
+        case .gemini, .agy, .codex:
             return []
         }
     }
@@ -128,7 +138,7 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
                 "HTTP_PROXY": "http://127.0.0.1:18081",
                 "NO_PROXY": "127.0.0.1,localhost"
             ]
-        case .gemini, .agy, .claudeCode, .codex:
+        case .gemini, .agy, .codex:
             return [:]
         }
     }
@@ -140,7 +150,6 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         case .antigravityIDE: return "Electron"
         case .gemini: return "Gemini"
         case .agy: return "agy"
-        case .claudeCode: return "claude"
         case .codex: return "codex"
         }
     }
@@ -159,7 +168,7 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
             return [
                 "com.google.antigravity-ide.helper"
             ]
-        case .gemini, .agy, .claudeCode, .codex:
+        case .gemini, .agy, .codex:
             return []
         }
     }
@@ -186,7 +195,7 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
     /// Arguments to pass to the CLI binary to get its version string
     var cliVersionArgs: [String] {
         switch self {
-        case .agy, .claudeCode, .codex: return ["--version"]
+        case .agy, .codex: return ["--version"]
         default: return []
         }
     }
@@ -204,7 +213,7 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .agy:
             return ["AGY_CLI_DISABLE_AUTO_UPDATE": "1"]
-        case .antigravity, .antigravityIDE, .gemini, .claudeCode, .codex:
+        case .antigravity, .antigravityIDE, .gemini, .codex:
             return [:]
         }
     }
@@ -213,7 +222,6 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
     var cliRealBinaryName: String {
         switch self {
         case .agy: return "agy-real"
-        case .claudeCode: return "claude-real"
         case .codex: return "codex-real"
         default: return ""
         }
@@ -223,7 +231,6 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
     var cliPatchedDirRelativePath: String {
         switch self {
         case .agy: return ".antigravity/antigravity/bin"
-        case .claudeCode: return ".antigravity/claude/bin"
         case .codex: return ".antigravity/codex/bin"
         default: return ""
         }

@@ -29,10 +29,13 @@ struct HomeView: View {
                 }
             }
             .listStyle(.sidebar)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                SidebarVersionFooter()
+            .safeAreaInset(edge: .top, spacing: 0) {
+                SidebarBrandHeader()
             }
-            .navigationSplitViewColumnWidth(min: 160, ideal: 180, max: 220)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                SidebarStatusFooter()
+            }
+            .navigationSplitViewColumnWidth(min: 172, ideal: 196, max: 236)
         } detail: {
             switch appState.selectedTab {
             case .overview:
@@ -50,10 +53,55 @@ struct HomeView: View {
     }
 }
 
-// MARK: - Sidebar Version Footer
+// MARK: - Sidebar Brand
 
-private struct SidebarVersionFooter: View {
+private struct SidebarBrandHeader: View {
+    var body: some View {
+        HStack(spacing: 9) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.accentColor.opacity(0.9), Color.accentColor.opacity(0.62)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                Image(systemName: "shippingbox.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: 26, height: 26)
+            .shadow(color: Color.accentColor.opacity(0.28), radius: 4, y: 1)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Antigravity")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Text("Proxy Launcher")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
+    }
+}
+
+// MARK: - Sidebar Status Footer
+
+/// 侧边栏底部：本地网关与上游代理的实时健康胶囊 + 版本 / 更新入口。
+private struct SidebarStatusFooter: View {
     @EnvironmentObject private var appState: LauncherAppState
+
+    @State private var gatewayState: ProxyManager.GatewayState = .stopped
+    @State private var gatewayRefreshed = false
+
+    private let proxyManager = ProxyManager.shared
+    private let gatewayPoller = Timer.publish(every: 8, on: .main, in: .common).autoconnect()
 
     private var updateInfo: ReleaseUpdateInfo? {
         guard let info = appState.releaseUpdateInfo,
@@ -63,52 +111,172 @@ private struct SidebarVersionFooter: View {
         return info
     }
 
-    var body: some View {
-        VStack(spacing: 0) {
-            Divider()
-                .opacity(0.3)
+    private var upstreamLabel: String {
+        let cfg = appState.proxyConfigDraft.proxy
+        let type = cfg.type.lowercased().contains("http") ? "HTTP" : "SOCKS5"
+        return "\(type) \(cfg.host):\(cfg.port)"
+    }
 
-            if let info = updateInfo {
-                Menu {
-                    if let notes = info.notes, !notes.isEmpty {
-                        Text("【更新日志】\n" + notes)
-                            .font(.system(.caption, design: .monospaced))
-                    }
-                    Divider()
-                    Button("打开下载页面") {
-                        if let urlString = info.downloadURL,
-                           let url = URL(string: urlString) {
-                            NSWorkspace.shared.open(url)
-                        }
-                    }
-                    Button("忽略此版本") {
-                        appState.ignoreCurrentReleaseUpdate()
-                    }
-                } label: {
-                    HStack {
-                        Spacer()
-                        Text("v\(appState.launcherVersionText) -> v\(info.latestVersion)")
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(.green)
-                        Spacer()
-                    }
-                    .padding(.vertical, 8)
-                    .contentShape(Rectangle())
-                }
-                .menuStyle(.borderlessButton)
-                .buttonStyle(.plain)
-            } else {
-                HStack {
-                    Spacer()
-                    Text("v\(appState.launcherVersionText)")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.green)
-                    Spacer()
-                }
-                .padding(.vertical, 8)
+    var body: some View {
+        VStack(spacing: 8) {
+            Divider()
+                .opacity(0.4)
+
+            VStack(spacing: 6) {
+                HealthPill(
+                    icon: "network.badge.shield.half.filled",
+                    title: "本地网关",
+                    detail: gatewayState.isRunning ? gatewayLabel : "未运行",
+                    color: gatewayState.isRunning ? .green : .secondary,
+                    pulsing: gatewayState.isRunning
+                )
+                HealthPill(
+                    icon: "antenna.radiowaves.left.and.right",
+                    title: "上游代理",
+                    detail: upstreamLabel,
+                    color: .blue,
+                    monospacedDetail: true
+                )
             }
+            .padding(.horizontal, 10)
+
+            versionFooter
+                .padding(.horizontal, 10)
+                .padding(.bottom, 8)
         }
         .background(.bar)
+        .onAppear { refreshGateway() }
+        .onReceive(gatewayPoller) { _ in refreshGateway() }
+    }
+
+    private var gatewayLabel: String {
+        switch gatewayState {
+        case .launchd(let pid):
+            return pid.map { "launchd · pid \($0)" } ?? "launchd 托管"
+        case .child(let pid):
+            return "子进程 · pid \(pid)"
+        case .stopped:
+            return "未运行"
+        }
+    }
+
+    private func refreshGateway() {
+        proxyManager.gatewayStateAsync { state in
+            gatewayState = state
+            gatewayRefreshed = true
+        }
+    }
+
+    @ViewBuilder
+    private var versionFooter: some View {
+        if let info = updateInfo {
+            Menu {
+                if let notes = info.notes, !notes.isEmpty {
+                    Text("【更新日志】\n" + notes)
+                        .font(.system(.caption, design: .monospaced))
+                }
+                Divider()
+                Button("打开下载页面") {
+                    if let urlString = info.downloadURL,
+                       let url = URL(string: urlString) {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                Button("忽略此版本") {
+                    appState.ignoreCurrentReleaseUpdate()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.orange)
+                    Text("v\(appState.launcherVersionText) → v\(info.latestVersion)")
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.orange)
+                    Spacer(minLength: 0)
+                    Text("可更新")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Color.orange.opacity(0.14), in: Capsule())
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.orange.opacity(0.08))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.22), lineWidth: 1)
+                )
+                .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .buttonStyle(.plain)
+        } else {
+            HStack(spacing: 5) {
+                Text("v\(appState.launcherVersionText)")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                if gatewayRefreshed {
+                    Text("已就绪")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+        }
+    }
+}
+
+/// 侧边栏健康胶囊（图标 + 标题 + 状态点 + 值）
+private struct HealthPill: View {
+    let icon: String
+    let title: String
+    let detail: String
+    let color: Color
+    var pulsing: Bool = false
+    var monospacedDetail: Bool = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.system(size: 10))
+                .foregroundStyle(color == .secondary ? Color.secondary : color)
+                .frame(width: 12)
+
+            VStack(alignment: .leading, spacing: 0) {
+                Text(title)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Text(detail)
+                    .font(.system(size: 10, weight: .medium, design: monospacedDetail ? .monospaced : .default))
+                    .foregroundStyle(.primary.opacity(0.82))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer(minLength: 0)
+
+            ZStack {
+                if pulsing {
+                    Circle()
+                        .fill(color.opacity(0.30))
+                        .frame(width: 11, height: 11)
+                }
+                Circle()
+                    .fill(color)
+                    .frame(width: 5.5, height: 5.5)
+            }
+            .frame(width: 11, height: 11)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .help("\(title): \(detail)")
     }
 }
 
@@ -124,19 +292,16 @@ private struct OverviewView: View {
     @State private var isRefreshHovered = false
     @State private var isRefreshing = false
     @State private var proxyConnected = false
+    @State private var isLogPanelExpanded = true
 
     private var refreshButtonFg: Color {
-        if isRefreshing || isRefreshHovered { return .blue }
-        return Color.primary.opacity(0.8)
+        if isRefreshing || isRefreshHovered { return .accentColor }
+        return Color.primary.opacity(0.75)
     }
     private var refreshButtonBg: Color {
-        if isRefreshing { return Color.blue.opacity(0.18) }
-        if isRefreshHovered { return Color.blue.opacity(0.12) }
-        return Color.primary.opacity(0.08)
-    }
-
-    private var isOverviewTabActive: Bool {
-        appState.selectedTab == .overview
+        if isRefreshing { return Color.accentColor.opacity(0.18) }
+        if isRefreshHovered { return Color.accentColor.opacity(0.10) }
+        return Color.primary.opacity(0.05)
     }
 
     private var statusColor: Color {
@@ -152,412 +317,721 @@ private struct OverviewView: View {
         }
     }
 
-    @ViewBuilder
+    private var statusSymbol: String {
+        switch appState.status {
+        case .running:
+            return "checkmark.circle.fill"
+        case .patchedReady:
+            return "bolt.badge.clock.fill"
+        case .patching, .launching, .cleaning:
+            return "arrow.triangle.2.circlepath"
+        case .error, .repairRequired:
+            return "exclamationmark.triangle.fill"
+        default:
+            return "app.badge.checkmark.fill"
+        }
+    }
+
+    private var isStatusPulsing: Bool {
+        switch appState.status {
+        case .patching, .launching, .cleaning: return true
+        default: return false
+        }
+    }
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("运行状态")
-                            .font(.title) // title 保持原生 22pt，但副标题放大
-                            .bold()
-                        Text("管理底层代理注入状态与核心资源余量")
-                            .font(.body) // 从 subheadline 放大到 body (13pt)，整体大气
-                            .foregroundStyle(.secondary)
-                    }
-                    
-                    Spacer()
-                    
-                    HStack(spacing: 12) {
-                        HStack(spacing: 6) {
-                            // 首页顶栏暂不展示 Claude Code / Codex 入口
-                            let apps = TargetApp.allCases.filter { $0 != .claudeCode && $0 != .codex }
-                            ForEach(Array(apps.enumerated()), id: \.element.id) { idx, app in
-                                let isComingSoon = (app.sourceType == nil)
-                                Button(action: {
-                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
-                                        appState.selectedApp = app
-                                    }
-                                }) {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: app.iconName)
-                                            .font(.system(size: 11))
-                                        Text(app.displayName)
-                                            .font(.system(size: 11, weight: .bold))
-                                    }
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(appState.selectedApp == app ? Color.blue.opacity(0.20) : Color.primary.opacity(0.08))
-                                    .foregroundStyle(appState.selectedApp == app ? .blue : .primary.opacity(0.75))
-                                    .clipShape(Capsule())
-                                    .overlay(
-                                        Capsule()
-                                            .stroke(appState.selectedApp == app ? Color.blue.opacity(0.4) : Color.clear, lineWidth: 1)
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(appState.isRunningWorkflow || isComingSoon)
-                                .opacity(isComingSoon ? 0.4 : 1.0)
-                                .help(isComingSoon ? "随后版本支持" : "")
-                            }
-                        }
-                    }
+            VStack(alignment: .leading, spacing: LauncherTheme.sectionSpacing) {
+                header
+
+                heroCard
+
+                metricsGrid
+
+                if shouldShowWorkflow {
+                    workflowStrip
                 }
 
-                HStack(alignment: .top, spacing: 16) {
-                    // 核心运行环境卡片 — 始终显示
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack {
-                            Image(systemName: "app.badge.checkmark.fill")
-                                .foregroundStyle(.blue)
-                            Text("核心运行环境")
-                                .font(.title3)
+                logPanel
 
-                            Spacer()
-
-                            // Refresh button
-                            Button(action: {
-                                isRefreshing = true
-                                appState.refresh()
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                                    isRefreshing = false
-                                }
-                            }) {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(refreshButtonFg)
-                                    .padding(5)
-                                    .background(refreshButtonBg)
-                                    .clipShape(Circle())
-                                    .rotationEffect(.degrees(isRefreshing ? 360 : 0))
-                                    .animation(isRefreshing ? .linear(duration: 0.6).repeatCount(1, autoreverses: false) : .default, value: isRefreshing)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(appState.isRunningWorkflow || isRefreshing)
-                            .onHover { hovering in
-                                withAnimation(.easeInOut(duration: 0.15)) {
-                                    isRefreshHovered = hovering
-                                }
-                            }
-                            .overlay(alignment: .bottom) {
-                                if isRefreshHovered {
-                                    Text(isRefreshing ? "刷新中..." : "刷新状态")
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(.regularMaterial)
-                                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                                        .offset(y: 18)
-                                        .fixedSize()
-                                }
-                            }
-
-                            // 核心控制按钮
-                            if appState.appInfo != nil {
-                                HStack(spacing: 6) {
-                                    if appState.status == .running {
-                                        Button(action: { appState.stopPatchedAppOnly() }) {
-                                            ButtonLabel(icon: "stop.circle", text: appState.selectedApp.targetType == .cliBinary ? "终止进程" : "关闭应用")
-                                        }
-                                        .dangerActionStyle()
-                                        .disabled(appState.isRunningWorkflow)
-
-                                        patchedAppButton(label: "修复应用", disabled: appState.isRunningWorkflow || !proxyConnected)
-                                        cleanEnvironmentButton
-                                    } else if appState.status == .patchedReady {
-                                        Button(action: { appState.launchPatchedAppOnly() }) {
-                                            ButtonLabel(icon: "play.circle", text: appState.selectedApp.targetType == .cliBinary ? "验证安装" : "启动应用")
-                                        }
-                                        .successActionStyle()
-                                        .disabled(appState.isRunningWorkflow)
-
-                                        patchedAppButton(label: "修复应用", disabled: appState.isRunningWorkflow || !proxyConnected)
-                                        cleanEnvironmentButton
-                                    } else {
-                                        patchedAppButton(label: "修复应用", disabled: appState.isRunningWorkflow || !proxyConnected)
-                                        cleanEnvironmentButton
-                                    }
-                                }
-                            }
-                        }
-
-                        // 代理未连接时提示
-                        if !proxyConnected && appState.appInfo != nil {
-                            HStack(spacing: 4) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.orange)
-                                Text("请先在代理设置中点击「检测」确认代理已连接")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.orange)
-                            }
-                            .padding(.top, 4)
-                        }
-
-                        if let app = appState.appInfo {
-                            VStack(alignment: .leading, spacing: 12) {
-                                HStack(spacing: 32) {
-                                    if appState.selectedApp.targetType != .cliBinary {
-                                        InfoItem(icon: "tag", title: "Bundle ID", value: app.bundleIdentifier)
-                                    }
-                                    InfoItem(icon: "number", title: "环境版本", value: app.version)
-                                }
-
-                                Divider()
-                                    .opacity(0.3)
-
-                                InfoItem(
-                                    icon: "checkmark.seal.fill",
-                                    title: "当前环境状态",
-                                    value: appState.status.title,
-                                    valueColor: statusColor,
-                                    isMono: false,
-                                    enableAction: false
-                                )
-
-                                ProxyStatusInfo(proxyConnected: $proxyConnected)
-
-                                HStack(alignment: .top, spacing: 8) {
-                                    Image(systemName: "arrow.triangle.branch")
-                                        .foregroundStyle(.purple)
-                                        .frame(width: 14, alignment: .top)
-                                        .padding(.top, 2)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("模型映射")
-                                            .font(.subheadline)
-                                            .foregroundStyle(.secondary)
-                                        Text(appState.proxyConfigDraft.mitm?.modelRoutingEnabled == true ? "已开启" : "未开启")
-                                            .font(.body)
-                                            .foregroundStyle(appState.proxyConfigDraft.mitm?.modelRoutingEnabled == true ? .green : .secondary)
-                                    }
-                                }
-
-                                InfoItem(icon: "macwindow", title: "官方原版路径", value: app.appPath, isMono: true)
-
-                                let isPatchedAppExists = FileManager.default.fileExists(atPath: FileSystemPaths.patchedApp.path)
-                                InfoItem(
-                                    icon: "lock.open",
-                                    title: "解锁版 App 路径",
-                                    value: isPatchedAppExists ? FileSystemPaths.patchedApp.path : "(未生成/已清理)",
-                                    valueColor: isPatchedAppExists ? .primary : .secondary,
-                                    isMono: true
-                                )
-
-                                let tokenDirPath = FileSystemPaths.appSupportRoot.appendingPathComponent("oauth_tokens").path
-                                let tokenFiles = try? FileManager.default.contentsOfDirectory(atPath: tokenDirPath)
-                                let hasTokenFiles = tokenFiles?.contains { $0.hasSuffix(".json") } == true
-
-                                InfoItem(
-                                    icon: "key",
-                                    title: "当前授权环境目录",
-                                    value: hasTokenFiles ? tokenDirPath : "(未授权)",
-                                    valueColor: hasTokenFiles ? .primary : .secondary,
-                                    isMono: true
-                                )
-                            }
-                        } else {
-                            VStack(spacing: 16) {
-                                Spacer()
-                                Image(systemName: "app.dashed")
-                                    .font(.system(size: 32))
-                                    .foregroundStyle(.secondary.opacity(0.5))
-                                Text("未检测到目标应用")
-                                    .font(.headline)
-                                    .foregroundStyle(.secondary)
-                                Text("请先安装 \(appState.selectedApp.displayName)，然后点击刷新")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.center)
-                                Spacer()
-                            }
-                            .frame(maxWidth: .infinity, minHeight: 160)
-                        }
-
-                    }
-                    .padding(20)
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
-                    .background(.thinMaterial)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(.white.opacity(0.08), lineWidth: 1)
-                    )
-                    .shadow(color: .black.opacity(0.03), radius: 6, x: 0, y: 3)
-
-
-                    }
-
-                HStack(alignment: .top, spacing: 16) {
-                    // 流程进度卡片
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack {
-                            Image(systemName: "checklist")
-                                .foregroundStyle(.orange)
-                            Text("流程进度")
-                                .font(.title3)
-                        }
-
-                        VStack(alignment: .leading, spacing: 12) {
-                            ForEach(appState.workflowItems) { item in
-                                HStack(alignment: .top, spacing: 10) {
-                                    workflowIcon(for: item.state)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(item.title)
-                                            .font(.system(size: 14.5, weight: .semibold)) // 由 body 放大到 14.5pt 加粗
-                                            .foregroundStyle(item.state == .pending ? .secondary : .primary)
-                                        if let detail = item.detail, !detail.isEmpty {
-                                            Text(detail)
-                                                .font(.subheadline) // 由 footnote 放大到 subheadline
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .padding(20)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .background(.thinMaterial)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(.white.opacity(0.08), lineWidth: 1)
-                    )
-                    .shadow(color: .black.opacity(0.03), radius: 6, x: 0, y: 3)
-
-                    // 拟真终端实时日志卡片
-                    VStack(spacing: 0) {
-                        // 终端窗口控制条 (OneDark 风格精致标题栏)
-                        HStack {
-                            Image(systemName: "terminal")
-                                .font(.footnote)
-                                .foregroundStyle(Color(red: 0.65, green: 0.68, blue: 0.76))
-                            
-                            Spacer()
-                            
-                            Text("INTELLIGENT RUNTIME LOGS")
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .foregroundStyle(Color(red: 0.65, green: 0.68, blue: 0.76))
-                            
-                            Spacer()
-                            
-                            // 一键复制日志按钮
-                            Button(action: {
-                                let allLogs = appState.logLines.joined(separator: "\n")
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(allLogs, forType: .string)
-                                justCopiedLogs = true
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                                    justCopiedLogs = false
-                                }
-                            }) {
-                                HStack(spacing: 4) {
-                                    Image(systemName: justCopiedLogs ? "checkmark" : "doc.on.doc")
-                                        .font(.system(size: 8))
-                                    Text(justCopiedLogs ? "已复制" : "复制日志")
-                                        .font(.system(size: 8, weight: .bold, design: .monospaced))
-                                }
-                                .foregroundStyle(justCopiedLogs ? .green : Color(red: 0.65, green: 0.68, blue: 0.76))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.white.opacity(0.06))
-                                .clipShape(RoundedRectangle(cornerRadius: 4))
-                            }
-                            .buttonStyle(.plain)
-                            .help("复制所有运行日志")
-
-                            // 清理日志按钮
-                            Button(action: {
-                                showClearLogsConfirm = true
-                            }) {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "trash")
-                                        .font(.system(size: 8))
-                                    Text("清理日志")
-                                        .font(.system(size: 8, weight: .bold, design: .monospaced))
-                                }
-                                .foregroundStyle(Color(red: 0.91, green: 0.49, blue: 0.50))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.white.opacity(0.06))
-                                .clipShape(RoundedRectangle(cornerRadius: 4))
-                            }
-                            .buttonStyle(.plain)
-                            .help("清空修复日志与系统日志")
-                            .confirmationDialog(
-                                "确认清理日志",
-                                isPresented: $showClearLogsConfirm,
-                                titleVisibility: .visible
-                            ) {
-                                Button("确认清理", role: .destructive) {
-                                    appState.clearLogs()
-                                }
-                                Button("取消", role: .cancel) {}
-                            } message: {
-                                Text("将删除修复日志和运行日志文件，此操作不可恢复。")
-                            }
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(Color(red: 0.16, green: 0.17, blue: 0.22)) // 经典暗色标题栏
-                        
-                        ScrollViewReader { proxy in
-                            ScrollView {
-                                LazyVStack(alignment: .leading, spacing: 6) {
-                                    ForEach(Array(appState.logLines.enumerated()), id: \.offset) { entry in
-                                        HStack(alignment: .top, spacing: 4) {
-                                            Text("❯")
-                                                .font(.system(size: 11, design: .monospaced))
-                                                .foregroundStyle(Color(red: 0.38, green: 0.62, blue: 0.86).opacity(0.8))
-                                            Text(entry.element)
-                                                .font(.system(size: 13, weight: .regular, design: .monospaced)) // 终端日志由 12 放大到 13，彻底清晰无压力
-                                                .foregroundStyle(logColor(for: entry.element))
-                                                .frame(maxWidth: .infinity, alignment: .leading)
-                                                .textSelection(.enabled)
-                                        }
-                                        .id(entry.offset)
-                                    }
-                                }
-                                .padding(12)
-                            }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .onChange(of: appState.logLines.count) { count in
-                                guard count > 0 else { return }
-                                withAnimation(.easeOut(duration: 0.25)) {
-                                    proxy.scrollTo(count - 1, anchor: .bottom)
-                                }
-                            }
-                        }
-                        .background(Color(red: 0.11, green: 0.12, blue: 0.16)) // 经典深钛金灰
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .stroke(Color.white.opacity(0.08), lineWidth: 1)
-                    )
-                    .shadow(color: .black.opacity(0.15), radius: 8, x: 0, y: 4)
-                }
-                .frame(height: 360)
-
-                Spacer(minLength: 10)
+                Spacer(minLength: 6)
             }
-            .padding(24)
+            .padding(LauncherTheme.pagePadding)
         }
+        .background(LauncherTheme.canvasBackground)
         .onAppear {
             Task { @MainActor in
                 appState.refresh()
             }
         }
-
     }
 
-    private var cleanEnvironmentButton: some View {
-        Button(action: { showCleanEnvironmentConfirm = true }) {
-            ButtonLabel(icon: "trash", text: "清理环境")
+    // MARK: Header
+
+    private var header: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 12) {
+                titleBlock
+                Spacer(minLength: 10)
+                appSwitcher(compact: false)
+                refreshButton
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                titleBlock
+                HStack(spacing: 10) {
+                    appSwitcher(compact: true)
+                    refreshButton
+                }
+            }
         }
-        .dangerActionStyle()
+    }
+
+    private var titleBlock: some View {
+        HStack(spacing: 14) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.accentColor.opacity(0.18), Color.accentColor.opacity(0.08)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.accentColor.opacity(0.24), lineWidth: 1)
+                Image(systemName: "gauge.with.needle")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+            }
+            .frame(width: 38, height: 38)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("运行状态")
+                    .font(.system(size: 20, weight: .bold))
+                Text("管理底层代理注入状态与核心资源余量")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// 目标应用切换器：每个目标带实时状态呼吸点（运行中 / 已就绪 / 已安装 / 未安装）
+    private func appSwitcher(compact: Bool) -> some View {
+        HStack(spacing: 3) {
+            let apps = TargetApp.allCases.filter { $0 != .codex }
+            ForEach(apps, id: \.id) { app in
+                let isComingSoon = (app.sourceType == nil)
+                let status = appState.allAppStatuses[app]
+                let isSelected = appState.selectedApp == app
+
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                        appState.selectedApp = app
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(statusColor(for: status))
+                            .frame(width: 5.5, height: 5.5)
+
+                        Image(systemName: app.iconName)
+                            .font(.system(size: 10.5, weight: .medium))
+
+                        if !compact {
+                            Text(app.displayName)
+                                .font(.system(size: 11, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.horizontal, compact ? 7 : 9)
+                    .padding(.vertical, 5)
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.primary.opacity(0.7))
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.clear)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(isSelected ? Color.accentColor.opacity(0.26) : Color.clear, lineWidth: 1)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(appState.isRunningWorkflow || isComingSoon)
+                .opacity(isComingSoon ? 0.4 : 1.0)
+                .help(isComingSoon ? "随后版本支持" : (status?.statusText ?? "未安装"))
+            }
+        }
+        .padding(3)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(Color.primary.opacity(0.045))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
+        )
+        .fixedSize()
+    }
+
+    private func statusColor(for status: MenuBarAppStatus?) -> Color {
+        guard let status else { return Color.secondary.opacity(0.35) }
+        if status.isRunning { return .green }
+        if status.isPatched { return .blue }
+        if status.isInstalled { return .orange }
+        return Color.secondary.opacity(0.35)
+    }
+
+    private var refreshButton: some View {
+        Button(action: {
+            isRefreshing = true
+            appState.refresh()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                isRefreshing = false
+            }
+        }) {
+            Image(systemName: "arrow.clockwise")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(refreshButtonFg)
+                .frame(width: 28, height: 28)
+                .background(refreshButtonBg, in: Circle())
+                .rotationEffect(.degrees(isRefreshing ? 360 : 0))
+                .animation(
+                    isRefreshing
+                        ? .linear(duration: 0.6).repeatCount(1, autoreverses: false)
+                        : .easeOut(duration: 0.2),
+                    value: isRefreshing
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(appState.isRunningWorkflow || isRefreshing)
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.15)) {
+                isRefreshHovered = hovering
+            }
+        }
+        .help(isRefreshing ? "刷新中…" : "刷新状态")
+    }
+
+    // MARK: Hero
+
+    private var heroCard: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .top, spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [statusColor.opacity(0.22), statusColor.opacity(0.08)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(statusColor.opacity(0.28), lineWidth: 1)
+                    Image(systemName: statusSymbol)
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(statusColor)
+                        .rotationEffect(.degrees(isStatusPulsing ? 360 : 0))
+                        .animation(
+                            isStatusPulsing
+                                ? .linear(duration: 1.4).repeatForever(autoreverses: false)
+                                : .default,
+                            value: isStatusPulsing
+                        )
+                }
+                .frame(width: 46, height: 46)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text(appState.selectedApp.displayName)
+                            .font(.system(size: 17, weight: .bold))
+                        Text(appState.selectedApp.targetType == .cliBinary ? "CLI" : "App")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Color.primary.opacity(0.07), in: Capsule())
+                    }
+
+                    Text(appState.status.title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(statusColor)
+
+                    Text(appState.status.description)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 12)
+
+                StatusDotBadge(
+                    text: appState.status.title,
+                    color: statusColor,
+                    pulsing: isStatusPulsing
+                )
+                .padding(.top, 2)
+            }
+
+            Divider()
+                .opacity(0.5)
+
+            HStack(alignment: .top, spacing: 18) {
+                if let app = appState.appInfo {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if appState.selectedApp.targetType != .cliBinary {
+                            HeroMetaRow(label: "Bundle ID", value: app.bundleIdentifier, mono: true)
+                        }
+                        HeroMetaRow(label: "环境版本", value: app.version)
+                        HeroMetaRow(
+                            label: "官方原版",
+                            value: app.appPath,
+                            mono: true,
+                            action: app.appPath.hasPrefix("/") ? { revealInFinder(app.appPath) } : nil
+                        )
+                        let patchedExists = FileManager.default.fileExists(atPath: FileSystemPaths.patchedApp.path)
+                        HeroMetaRow(
+                            label: "解锁版",
+                            value: patchedExists ? FileSystemPaths.patchedApp.path : "(未生成 / 已清理)",
+                            mono: true,
+                            secondary: !patchedExists,
+                            action: patchedExists ? { revealInFinder(FileSystemPaths.patchedApp.path) } : nil
+                        )
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    HStack(spacing: 10) {
+                        Image(systemName: "app.dashed")
+                            .font(.system(size: 22))
+                            .foregroundStyle(.secondary.opacity(0.5))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("未检测到目标应用")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            Text("请先安装 \(appState.selectedApp.displayName)，然后点击刷新")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                Divider()
+                    .frame(height: 74)
+                    .opacity(0.5)
+
+                actionColumn
+                    .frame(width: 236, alignment: .leading)
+            }
+
+            if !proxyConnected, appState.appInfo != nil {
+                InlineBannerView(
+                    style: .warning,
+                    message: "代理未连通：请先在「代理设置」中点击「检测」，确认节点可用后再修复。"
+                )
+            }
+
+            if let ca = appState.caBundleStatus, ca.needsAttention {
+                InlineBannerView(
+                    style: ca.severity == .needsRepair ? .danger : .warning,
+                    message: ca.summary
+                ) {
+                    switch ca.severity {
+                    case .needsRepair, .injectionMissing:
+                        Button(ca.severity == .needsRepair ? "立即重新修复" : "重新修复") {
+                            appState.patchOnly()
+                        }
+                        .secondaryActionStyle()
+                        .disabled(appState.isRunningWorkflow || !proxyConnected)
+                    default:
+                        EmptyView()
+                    }
+                }
+            }
+        }
+        .padding(18)
+        .background(
+            RoundedRectangle(cornerRadius: LauncherTheme.cardCornerRadius, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            LauncherTheme.cardBackground,
+                            LauncherTheme.cardBackground.opacity(0.92)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .shadow(color: .black.opacity(0.05), radius: 10, x: 0, y: 3)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: LauncherTheme.cardCornerRadius, style: .continuous)
+                .strokeBorder(statusColor.opacity(0.18), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private var actionColumn: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("快捷操作")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+
+            if appState.appInfo != nil {
+                if appState.status == .running {
+                    Button {
+                        appState.stopPatchedAppOnly()
+                    } label: {
+                        ButtonLabel(
+                            icon: "stop.circle",
+                            text: appState.selectedApp.targetType == .cliBinary ? "终止进程" : "关闭应用"
+                        )
+                        .frame(maxWidth: .infinity)
+                    }
+                    .dangerActionStyle()
+                    .disabled(appState.isRunningWorkflow)
+
+                    patchedAppButton(label: "修复应用", disabled: appState.isRunningWorkflow || !proxyConnected)
+                    cleanEnvironmentButton
+                } else if appState.status == .patchedReady {
+                    Button {
+                        appState.launchPatchedAppOnly()
+                    } label: {
+                        ButtonLabel(
+                            icon: "play.circle.fill",
+                            text: appState.selectedApp.targetType == .cliBinary ? "验证安装" : "启动应用"
+                        )
+                        .frame(maxWidth: .infinity)
+                    }
+                    .successActionStyle()
+                    .disabled(appState.isRunningWorkflow)
+
+                    patchedAppButton(label: "修复应用", disabled: appState.isRunningWorkflow || !proxyConnected)
+                    cleanEnvironmentButton
+                } else {
+                    patchedAppButton(label: "修复应用", disabled: appState.isRunningWorkflow || !proxyConnected)
+                    cleanEnvironmentButton
+                }
+            } else {
+                Text("安装目标应用后，这里会出现一键修复与启动入口。")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 0)
+        }
+    }
+
+    // MARK: Metrics (Bento)
+
+    private var metricsGrid: some View {
+        HStack(alignment: .top, spacing: 12) {
+            metricCard(
+                icon: "antenna.radiowaves.left.and.right",
+                iconColor: .blue,
+                title: "代理连通性",
+                subtitle: "上游节点实时探测"
+            ) {
+                ProxyStatusInfo(proxyConnected: $proxyConnected)
+            }
+
+            metricCard(
+                icon: "arrow.triangle.branch",
+                iconColor: .purple,
+                title: "模型映射",
+                subtitle: "AI 接口跨厂商转译"
+            ) {
+                MitmToggleRow()
+            }
+
+            metricCard(
+                icon: "checkmark.shield.fill",
+                iconColor: caTint,
+                title: "证书信任库",
+                subtitle: "MITM CA 与系统根合并"
+            ) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(appState.caBundleStatus?.summary ?? "尚未生成信任库")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(appState.caBundleStatus?.severity == .ok ? Color.primary : caTint)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if let ca = appState.caBundleStatus {
+                        Text("\(ca.certCount) / 门槛 \(ca.threshold) 张")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+    }
+
+    private var caTint: Color {
+        guard let ca = appState.caBundleStatus else { return .secondary }
+        switch ca.severity {
+        case .ok: return .green
+        case .missing, .notInjected, .injectionMissing: return .orange
+        case .needsRepair: return .red
+        }
+    }
+
+    private func metricCard<Content: View>(
+        icon: String,
+        iconColor: Color,
+        title: String,
+        subtitle: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SectionCardHeader(
+                icon: icon,
+                iconColor: iconColor,
+                title: title,
+                subtitle: subtitle
+            )
+
+            content()
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, minHeight: 132, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: LauncherTheme.cardCornerRadius, style: .continuous)
+                .fill(LauncherTheme.cardBackground)
+                .shadow(color: .black.opacity(0.04), radius: 6, x: 0, y: 2)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: LauncherTheme.cardCornerRadius, style: .continuous)
+                .strokeBorder(LauncherTheme.cardBorder, lineWidth: 1)
+        )
+    }
+
+    // MARK: Workflow strip
+
+    private var shouldShowWorkflow: Bool {
+        appState.isRunningWorkflow || appState.workflowItems.contains { $0.state != .pending }
+    }
+
+    private var workflowStrip: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Image(systemName: "checklist")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.orange)
+                Text("流程进度")
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                let done = appState.workflowItems.filter { $0.state == .completed }.count
+                Text("\(done) / \(appState.workflowItems.count)")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    ForEach(appState.workflowItems) { item in
+                        workflowChip(item)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(appState.workflowItems) { item in
+                        workflowChip(item, fullWidth: true)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: LauncherTheme.cardCornerRadius, style: .continuous)
+                .fill(LauncherTheme.cardBackground)
+                .shadow(color: .black.opacity(0.04), radius: 6, x: 0, y: 2)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: LauncherTheme.cardCornerRadius, style: .continuous)
+                .strokeBorder(LauncherTheme.cardBorder, lineWidth: 1)
+        )
+    }
+
+    private func workflowChip(_ item: LaunchWorkflowItem, fullWidth: Bool = false) -> some View {
+        HStack(spacing: 6) {
+            workflowIcon(for: item.state)
+
+            VStack(alignment: .leading, spacing: 0) {
+                Text(item.title)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(item.state == .pending ? .secondary : .primary)
+                    .lineLimit(1)
+                if let detail = item.detail, !detail.isEmpty {
+                    Text(detail)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            if fullWidth { Spacer(minLength: 0) }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .frame(maxWidth: fullWidth ? .infinity : nil, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(item.state == .pending ? Color.primary.opacity(0.03) : Color.primary.opacity(0.055))
+        )
+    }
+
+    // MARK: Log panel
+
+    private var logPanel: some View {
+        VStack(spacing: 0) {
+            logHeader
+
+            if isLogPanelExpanded {
+                Divider()
+                    .opacity(0.35)
+
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 5) {
+                            ForEach(Array(appState.logLines.enumerated()), id: \.offset) { entry in
+                                HStack(alignment: .top, spacing: 6) {
+                                    Text("❯")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(Color(red: 0.40, green: 0.64, blue: 0.90).opacity(0.85))
+                                    Text(entry.element)
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .foregroundStyle(logColor(for: entry.element))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .textSelection(.enabled)
+                                }
+                                .id(entry.offset)
+                            }
+                        }
+                        .padding(12)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 150, maxHeight: 240)
+                    .onChange(of: appState.logLines.count) { count in
+                        guard count > 0 else { return }
+                        withAnimation(.easeOut(duration: 0.22)) {
+                            proxy.scrollTo(count - 1, anchor: .bottom)
+                        }
+                    }
+                }
+                .background(Color(nsColor: .textBackgroundColor).opacity(0.55))
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: LauncherTheme.cardCornerRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: LauncherTheme.cardCornerRadius, style: .continuous)
+                .strokeBorder(LauncherTheme.cardBorder, lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.04), radius: 6, x: 0, y: 2)
+        .animation(.easeInOut(duration: 0.22), value: isLogPanelExpanded)
+    }
+
+    private var logHeader: some View {
+        HStack(spacing: 9) {
+            Image(systemName: "terminal")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.secondary)
+
+            Text("运行日志")
+                .font(.system(size: 12.5, weight: .semibold))
+
+            Text("\(appState.logLines.count)")
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(Color.primary.opacity(0.06), in: Capsule())
+
+            Spacer()
+
+            Button {
+                let allLogs = appState.logLines.joined(separator: "\n")
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(allLogs, forType: .string)
+                justCopiedLogs = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    justCopiedLogs = false
+                }
+            } label: {
+                ButtonLabel(
+                    icon: justCopiedLogs ? "checkmark" : "doc.on.doc",
+                    text: justCopiedLogs ? "已复制" : "复制"
+                )
+            }
+            .buttonStyle(ModernActionButtonStyle(variant: .secondary, compact: true))
+            .help("复制所有运行日志")
+
+            Button {
+                showClearLogsConfirm = true
+            } label: {
+                ButtonLabel(icon: "trash", text: "清理")
+            }
+            .buttonStyle(ModernActionButtonStyle(variant: .secondary, compact: true))
+            .help("清空修复日志与系统日志")
+            .confirmationDialog(
+                "确认清理日志",
+                isPresented: $showClearLogsConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("确认清理", role: .destructive) {
+                    appState.clearLogs()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将删除修复日志和运行日志文件，此操作不可恢复。")
+            }
+
+            Button {
+                isLogPanelExpanded.toggle()
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .rotationEffect(.degrees(isLogPanelExpanded ? 180 : 0))
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(isLogPanelExpanded ? "收起日志" : "展开日志")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(LauncherTheme.cardBackground)
+    }
+
+    private func logColor(for line: String) -> Color {
+        let upper = line.uppercased()
+        if upper.contains("[ERROR]") || upper.contains("FAILED") || upper.contains("ERROR:") {
+            return Color(red: 0.91, green: 0.49, blue: 0.50)
+        } else if upper.contains("[WARN]") || upper.contains("WARNING:") {
+            return Color(red: 0.94, green: 0.80, blue: 0.56)
+        } else if upper.contains("[DEBUG]") {
+            return Color(red: 0.55, green: 0.59, blue: 0.67)
+        } else if upper.contains("SUCCESS") || upper.contains("[INFO]") {
+            return Color(red: 0.44, green: 0.75, blue: 0.56)
+        }
+        return Color.primary.opacity(0.82)
+    }
+
+    // MARK: Actions
+
+    private var cleanEnvironmentButton: some View {
+        Button {
+            showCleanEnvironmentConfirm = true
+        } label: {
+            ButtonLabel(icon: "trash", text: "清理环境")
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(ModernActionButtonStyle(variant: .secondary))
         .disabled(appState.isRunningWorkflow)
         .confirmationDialog(
             "确认清理环境",
@@ -578,12 +1052,19 @@ private struct OverviewView: View {
     }
 
     private func patchedAppButton(label: String, disabled: Bool) -> some View {
-        Button(action: { appState.patchOnly() }) {
+        Button {
+            appState.patchOnly()
+        } label: {
             ButtonLabel(icon: "wrench", text: label)
+                .frame(maxWidth: .infinity)
         }
         .primaryActionStyle()
         .disabled(disabled)
-        .opacity(disabled ? 0.5 : 1.0)
+    }
+
+    private func revealInFinder(_ path: String) {
+        let url = URL(fileURLWithPath: path)
+        NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
     @ViewBuilder
@@ -591,30 +1072,81 @@ private struct OverviewView: View {
         switch state {
         case .pending:
             Image(systemName: "circle.dashed")
+                .font(.system(size: 11))
                 .foregroundStyle(.gray.opacity(0.5))
         case .running:
             RotatingIcon()
         case .completed:
             Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 11))
                 .foregroundStyle(.green)
         case .failed:
             Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: 11))
                 .foregroundStyle(.red)
         }
     }
+}
 
-    private func logColor(for line: String) -> Color {
-        let upper = line.uppercased()
-        if upper.contains("[ERROR]") || upper.contains("FAILED") || upper.contains("ERROR:") {
-            return Color(red: 0.91, green: 0.49, blue: 0.50) // 柔和的亮红
-        } else if upper.contains("[WARN]") || upper.contains("WARNING:") {
-            return Color(red: 0.94, green: 0.80, blue: 0.56) // 亮色琥珀橙
-        } else if upper.contains("[DEBUG]") {
-            return Color(red: 0.53, green: 0.57, blue: 0.65) // 浅灰蓝
-        } else if upper.contains("SUCCESS") || upper.contains("[INFO]") {
-            return Color(red: 0.56, green: 0.80, blue: 0.62) // 柔和青葱绿
+// MARK: - Hero meta row
+
+private struct HeroMetaRow: View {
+    let label: String
+    let value: String
+    var mono: Bool = false
+    var secondary: Bool = false
+    var action: (() -> Void)? = nil
+
+    @State private var isHovered = false
+    @State private var justCopied = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(label)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .frame(width: 56, alignment: .leading)
+
+            Text(value)
+                .font(.system(size: 11.5, design: mono ? .monospaced : .default))
+                .foregroundStyle(secondary ? Color.secondary : Color.primary.opacity(0.88))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(value)
+
+            if isHovered, !value.isEmpty, !value.hasPrefix("(") {
+                HStack(spacing: 2) {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(value, forType: .string)
+                        justCopied = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                            justCopied = false
+                        }
+                    } label: {
+                        Image(systemName: justCopied ? "checkmark" : "doc.on.doc")
+                    }
+                    .iconButtonStyle()
+                    .help(justCopied ? "已复制" : "复制")
+
+                    if let action {
+                        Button(action: action) {
+                            Image(systemName: "arrow.right.to.line.compact")
+                        }
+                        .iconButtonStyle()
+                        .help("在 Finder 中定位")
+                    }
+                }
+                .transition(.opacity)
+            }
+
+            Spacer(minLength: 0)
         }
-        return Color(red: 0.85, green: 0.87, blue: 0.91) // 护眼灰白文本
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.15)) {
+                isHovered = hovering
+            }
+        }
     }
 }
 
@@ -622,6 +1154,7 @@ private struct RotatingIcon: View {
     @State private var degree = 0.0
     var body: some View {
         Image(systemName: "arrow.triangle.2.circlepath")
+            .font(.system(size: 11))
             .foregroundStyle(.blue)
             .rotationEffect(.degrees(degree))
             .onAppear {
@@ -629,80 +1162,6 @@ private struct RotatingIcon: View {
                     degree = 360.0
                 }
             }
-    }
-}
-
-private struct InfoItem: View {
-    let icon: String
-    let title: String
-    let value: String
-    var valueColor: Color = .primary
-    var isMono: Bool = false
-    var enableAction: Bool = true
-
-    @State private var isHovered = false
-    @State private var justCopied = false
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: icon)
-                .foregroundStyle(.secondary)
-                .frame(width: 14, alignment: .top)
-                .padding(.top, 2)
-            
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.subheadline) // 由 footnote 放大到 subheadline (12pt)，整体非常醒目大气
-                    .foregroundStyle(.secondary)
-                
-                HStack(spacing: 6) {
-                    Text(value)
-                        .font(isMono ? .system(size: 12.5, design: .monospaced) : .body) // mono 由 11.5 放大到 12.5，普通值由 subheadline (12pt) 放大到 body (13pt) // 微调 mono 路径字体大小
-                        .foregroundStyle(valueColor)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .help(value)
-                    
-                    if enableAction && isHovered && !value.isEmpty && !value.hasPrefix("(") {
-                        HStack(spacing: 4) {
-                            Button(action: {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(value, forType: .string)
-                                justCopied = true
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                                    justCopied = false
-                                }
-                            }) {
-                                Image(systemName: justCopied ? "checkmark" : "doc.on.doc")
-                                    .font(.system(size: 9))
-                                    .foregroundStyle(justCopied ? .green : .secondary)
-                            }
-                            .buttonStyle(.plain)
-                            .help(justCopied ? "已复制" : "复制路径")
-                            
-                            if value.hasPrefix("/") {
-                                Button(action: {
-                                    let url = URL(fileURLWithPath: value)
-                                    NSWorkspace.shared.activateFileViewerSelecting([url])
-                                }) {
-                                    Image(systemName: "arrow.right.to.line.compact")
-                                        .font(.system(size: 9))
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.plain)
-                                .help("在 Finder 中定位")
-                            }
-                        }
-                        .transition(.opacity)
-                    }
-                }
-            }
-        }
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.15)) {
-                isHovered = hovering
-            }
-        }
     }
 }
 
@@ -719,46 +1178,43 @@ private struct ProxyStatusInfo: View {
     private var proxyOK: Bool { lastResult?.isOK == true }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "antenna.radiowaves.left.and.right")
-                .foregroundStyle(.secondary)
-                .frame(width: 14, alignment: .top)
-                .padding(.top, 2)
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(lastResult == nil ? Color.secondary.opacity(0.5) : (proxyOK ? Color.green : Color.red))
+                    .frame(width: 6.5, height: 6.5)
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text("代理连通性")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                Text(lastResult == nil ? "未检测" : (proxyOK ? "已连接" : "连接异常"))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(lastResult == nil ? .secondary : (proxyOK ? Color.green : Color.red))
 
-                    Circle()
-                        .fill(lastResult == nil ? .gray : (proxyOK ? Color.green : Color.red))
-                        .frame(width: 6, height: 6)
+                Spacer(minLength: 4)
 
-                    if let result = lastResult {
-                        Text(result.isOK ? "已连接" : "异常")
-                            .font(.caption)
-                            .foregroundStyle(result.isOK ? Color.green : Color.red)
-                    } else {
-                        Text("未检测")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Button(action: { check() }) {
-                        ButtonLabel(icon: "antenna.radiowaves.left.and.right", text: isChecking ? "检测中" : "检测")
-                    }
-                    .primaryActionStyle()
-                    .disabled(isChecking)
+                Button {
+                    check()
+                } label: {
+                    ButtonLabel(
+                        icon: isChecking ? "hourglass" : "antenna.radiowaves.left.and.right",
+                        text: isChecking ? "检测中" : "检测"
+                    )
                 }
-
-                if let result = lastResult, !result.isOK, let error = result.error {
-                    Text(error)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(Color.red)
-                        .lineLimit(1)
-                }
+                .buttonStyle(ModernActionButtonStyle(variant: .secondary, compact: true))
+                .disabled(isChecking)
             }
+
+            Text("\(appState.proxyConfigDraft.proxy.host):\(appState.proxyConfigDraft.proxy.port)")
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+
+            if let result = lastResult, !result.isOK, let error = result.error {
+                Text(error)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 0)
         }
         .onAppear { check() }
     }
@@ -784,51 +1240,52 @@ private struct MitmToggleRow: View {
     private var isGemini: Bool { appState.selectedApp == .gemini }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "arrow.triangle.branch")
-                .foregroundStyle(isGemini ? .gray : .purple)
-                .frame(width: 14, alignment: .top)
-                .padding(.top, 2)
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack {
-                    Text("模型映射")
-                        .font(.subheadline)
-                        .foregroundStyle(isGemini ? Color.secondary.opacity(0.4) : Color.secondary)
-
-                    Spacer()
-
-                    if isGemini {
-                        Text("不支持")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .padding(.trailing, 4)
-                    } else {
-                        Toggle("", isOn: Binding(
-                            get: { appState.proxyConfigDraft.mitm?.modelRoutingEnabled ?? false },
-                            set: { newValue in
-                                if appState.proxyConfigDraft.mitm != nil {
-                                    appState.proxyConfigDraft.mitm?.modelRoutingEnabled = newValue
-                                } else {
-                                    appState.proxyConfigDraft.mitm = .init(modelRoutingEnabled: newValue)
-                                }
-                                appState.saveProxyConfig()
-                            }
-                        ))
-                        .toggleStyle(.switch)
-                        .labelsHidden()
-                        .scaleEffect(0.85)
-                        .help("切换后会自动重启本地网关并生效")
-                    }
-                }
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(isGemini ? Color.secondary.opacity(0.5)
+                          : ((appState.proxyConfigDraft.mitm?.modelRoutingEnabled ?? false) ? Color.purple : Color.secondary.opacity(0.5)))
+                    .frame(width: 6.5, height: 6.5)
 
                 Text(isGemini
-                     ? "Gemini 为独立应用通道，无需模型映射"
-                     : "将 AI 接口请求重定向至本地转译代理，切换后自动重启网关生效")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                     ? "不支持"
+                     : ((appState.proxyConfigDraft.mitm?.modelRoutingEnabled ?? false) ? "已开启" : "未开启"))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(isGemini ? Color.secondary : Color.primary.opacity(0.85))
+
+                Spacer(minLength: 4)
+
+                if isGemini {
+                    Text("独立通道")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                } else {
+                    Toggle("", isOn: Binding(
+                        get: { appState.proxyConfigDraft.mitm?.modelRoutingEnabled ?? false },
+                        set: { newValue in
+                            if appState.proxyConfigDraft.mitm != nil {
+                                appState.proxyConfigDraft.mitm?.modelRoutingEnabled = newValue
+                            } else {
+                                appState.proxyConfigDraft.mitm = .init(modelRoutingEnabled: newValue)
+                            }
+                            appState.saveProxyConfig()
+                        }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .labelsHidden()
+                    .help("切换后会自动重启本地网关并生效")
+                }
             }
+
+            Text(isGemini
+                 ? "Gemini 为独立应用通道，无需模型映射"
+                 : "将 AI 接口请求重定向至本地转译代理，切换后自动重启网关生效")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: 0)
         }
     }
 }
-
