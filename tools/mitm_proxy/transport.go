@@ -32,18 +32,22 @@ const (
 	// a dead path painful.
 	upstreamTLSHandshakeTimeout = 15 * time.Second
 
-	// upstreamResponseHeaderTimeout bounds the wait for the upstream's response
-	// headers. Streaming responses (SSE) only have to deliver headers here; the
-	// body is streamed unbounded afterwards, so this does not cap generation
-	// time. It must stay generous: Gemini flushes headers only when the first
-	// chunk is ready, and a model switch mid-conversation replays a huge history
-	// (hundreds of KB plus dozens of tool definitions), where prefill alone can
-	// exceed one minute.
-	upstreamResponseHeaderTimeout = 120 * time.Second
-
 	// upstreamExpectContinueTimeout is the standard 100-continue grace period.
 	upstreamExpectContinueTimeout = 5 * time.Second
 )
+
+// upstreamResponseHeaderTimeout bounds the wait for the upstream's response
+// headers. Streaming responses (SSE) only have to deliver headers here; the
+// body is streamed unbounded afterwards, so this does not cap generation time.
+// It must stay generous: Gemini flushes headers only when the first chunk is
+// ready, and a model switch mid-conversation replays a huge history (hundreds
+// of KB plus dozens of tool definitions), where prefill alone can exceed one
+// minute.
+//
+// 可用 UPSTREAM_HEADER_TIMEOUT_SEC 覆盖（默认 180s）。超过这个上限时 goproxy 会
+// 直接中断请求并只打印 "Cannot read response from mitm'd server"，
+// 所以它既是超时也是"这条请求会失败"的判据。
+var upstreamResponseHeaderTimeout = loadHeaderTimeout()
 
 // newSocks5Transport builds the shared outbound transport used by both the
 // goproxy engine and provider http.Clients (via http.DefaultTransport).
@@ -57,9 +61,10 @@ func newSocks5Transport(socks5Addr string) (*http.Transport, error) {
 	}
 
 	return &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return dialThroughSocks5(ctx, dialer, network, addr)
-		},
+		DialContext: timedDialContext(upstreamLabel("socks5", socks5Addr),
+			func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return dialThroughSocks5(ctx, dialer, network, addr)
+			}),
 		TLSHandshakeTimeout:   upstreamTLSHandshakeTimeout,
 		ResponseHeaderTimeout: upstreamResponseHeaderTimeout,
 		ExpectContinueTimeout: upstreamExpectContinueTimeout,
@@ -81,10 +86,11 @@ func newHTTPProxyTransport(proxyType, addr string) (*http.Transport, error) {
 
 	return &http.Transport{
 		Proxy: http.ProxyURL(u),
-		DialContext: (&net.Dialer{
-			Timeout:   socks5DialTimeout,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		DialContext: timedDialContext(upstreamLabel(proxyType, addr),
+			(&net.Dialer{
+				Timeout:   socks5DialTimeout,
+				KeepAlive: 30 * time.Second,
+			}).DialContext),
 		TLSHandshakeTimeout:   upstreamTLSHandshakeTimeout,
 		ResponseHeaderTimeout: upstreamResponseHeaderTimeout,
 		ExpectContinueTimeout: upstreamExpectContinueTimeout,

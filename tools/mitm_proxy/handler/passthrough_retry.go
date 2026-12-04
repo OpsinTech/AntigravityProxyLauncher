@@ -32,13 +32,48 @@ const passthroughRetryBaseDelay = time.Second
 // transport timeout per attempt, tripling the wait before the client saw a 502.
 const passthroughRetryBudget = 20 * time.Second
 
+// slowHeaderWarn is how long the wait for upstream response headers may take
+// before it is logged. Gemini flushes headers only when the first chunk is
+// ready, so this is the prefill latency of the request: a few seconds is
+// normal on a large replayed history, tens of seconds means a weak egress path.
+const slowHeaderWarn = 3 * time.Second
+
 // passthroughControlRetryBudget is the ceiling for idempotent control RPCs
 // (listExperiments / loadCodeAssist / fetchUserInfo / ...). They are cheap and
 // their failure is amplified: one swallowed TLS ClientHello makes the IDE treat
-// all Gemini models as unavailable. One retry (15s timeout + 1s backoff + 15s)
-// fits in this budget, so a transient node hiccup no longer surfaces as a 502
-// that breaks model selection.
+// all Gemini models as unavailable. Each attempt is capped separately by
+// controlAttemptTimeout, so three attempts (10s + 1s + 10s + 2s + 10s) fit in
+// this budget and a transient node hiccup no longer surfaces as a 502 that
+// breaks model selection.
 const passthroughControlRetryBudget = 32 * time.Second
+
+// controlAttemptTimeout caps a single attempt of an idempotent control RPC
+// (listExperiments / loadCodeAssist / fetchAvailableModels / fetchUserInfo).
+//
+// 这些 RPC 是几百字节的 JSON，实测 1-2s 就有响应；而 transport 的头部等待上限
+// （120-180s）是照 600KB prefill 定的。用同一个上限去等一个本该 1s 回来的
+// 控制请求，等于把整份重试预算烧在第一次尝试上——预算只有 32s，第一次就等
+// 120s，后面的重试永远不会发生。
+const controlAttemptTimeout = 10 * time.Second
+
+// isHeaderTimeoutError 识别 net/http 的响应头等待超时。
+//
+// 必须在 errors.Is(err, context.DeadlineExceeded) 之前判断：Go 1.27 里
+// 这个错误的类型是带
+//
+//	func (e *timeoutError) Is(err error) bool { return err == context.DeadlineExceeded }
+//
+// 的 timeoutError，所以 errors.Is(err, context.DeadlineExceeded) 对它返回 true。
+// 于是 isRetryableControlRPCTimeout 会把「上游迟迟不回头部」当成「客户端自己
+// 放弃了」，直接判成一次都不许重试——线上那 259 条
+// "not retrying after ... timeout awaiting response headers" 紧跟 502 就是这么来的：
+// 重试逻辑写了、预算也留了，但一次都没执行过。
+func isHeaderTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "timeout awaiting response headers")
+}
 
 // isTimeoutOrCanceled reports whether err is a timeout, a cancellation, or a
 // caller deadline — the class that is only worth retrying for idempotent
@@ -122,6 +157,7 @@ func roundTripWithRetry(tag string, r *http.Request, bodyBytes []byte, ctx *gopr
 
 	start := time.Now()
 	var lastErr error
+	clientCtx := r.Context() // 整个重试过程共用：判断"客户端是否还在等"
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		if attempt > 0 {
 			delay := passthroughRetryBaseDelay * time.Duration(attempt)
@@ -130,8 +166,9 @@ func roundTripWithRetry(tag string, r *http.Request, bodyBytes []byte, ctx *gopr
 					tag, r.URL.Path, attempt, spent.Round(time.Millisecond), budget, lastErr)
 				break
 			}
-			log.Printf("[%s] Passthrough %s: transient upstream failure, retry %d/%d in %v (last: %v)",
-				tag, r.URL.Path, attempt, maxRetries, delay, lastErr)
+			log.Printf("[%s] Passthrough %s: transient upstream failure, retry %d/%d in %v (elapsed %v, last: %v)",
+				tag, r.URL.Path, attempt, maxRetries, delay,
+				time.Since(start).Round(time.Millisecond), lastErr)
 			time.Sleep(delay)
 		}
 
@@ -144,15 +181,41 @@ func roundTripWithRetry(tag string, r *http.Request, bodyBytes []byte, ctx *gopr
 			r.ContentLength = 0
 		}
 
+		// 控制类 RPC 单独设短超时（见 controlAttemptTimeout），并记录客户端自己的
+		// context：它才是"人已经走了"的判据，而不是错误类型。
+		// 只给非流式的控制类 RPC 设单次超时：流式响应在头部到达后要一直读到结束，
+		// 给它挂 10s deadline 等于在第 10 秒自己掐断自己的流。
+		attemptCtx, cancelAttempt := clientCtx, context.CancelFunc(func() {})
+		if controlRPC && !isStream {
+			attemptCtx, cancelAttempt = context.WithTimeout(clientCtx, controlAttemptTimeout)
+			r = r.WithContext(attemptCtx)
+		}
+
+		attemptStart := time.Now()
 		resp, err := ctx.RoundTrip(r)
+		cancelAttempt()
+
 		if err != nil {
 			lastErr = fmt.Errorf("roundtrip failed: %w", err)
-			if !isRetryablePassthroughError(err) && !(controlRPC && isRetryableControlRPCTimeout(err)) {
+			retryable := isRetryablePassthroughError(err) || (controlRPC && isRetryableControlRPCTimeout(err))
+			// 头部等待超时、或本次尝试自己的短超时到期：只要客户端还在等，就换一条
+			// 新连接再试。这两类失败都发生在任何字节写给客户端之前，重试是安全的。
+			if controlRPC && clientCtx.Err() == nil &&
+				(isHeaderTimeoutError(err) || attemptCtx.Err() == context.DeadlineExceeded) {
+				retryable = true
+				log.Printf("[%s] Passthrough %s: control RPC timed out after %v (client still waiting, attempt %d/%d)",
+					tag, r.URL.Path, time.Since(attemptStart).Round(time.Millisecond), attempt+1, maxRetries+1)
+			}
+			if !retryable {
 				// Timeout or cancellation on a model call: another attempt cannot
 				// help and would only stack more waiting on top of the client's.
 				log.Printf("[%s] Passthrough %s: not retrying after %v (dead path or canceled request)",
 					tag, r.URL.Path, lastErr)
 				break
+			}
+			// 那条卡死的连接可能还躺在池子里：不抽走，下一次尝试大概率撞上同一片乌云。
+			if ctx.Proxy != nil && ctx.Proxy.Tr != nil {
+				ctx.Proxy.Tr.CloseIdleConnections()
 			}
 			continue
 		}
@@ -162,20 +225,37 @@ func roundTripWithRetry(tag string, r *http.Request, bodyBytes []byte, ctx *gopr
 		}
 
 		// Headers received: the stream is live, forward immediately — never
-		// buffer, never retry after this point.
+		// buffer, never retry after this point. The wait for those headers is
+		// the request's prefill latency, which is worth a line on a weak path.
+		headerWait := time.Since(attemptStart)
+		if headerWait >= slowHeaderWarn {
+			log.Printf("[%s] upstream headers %s: status=%d attempt=%d/%d wait=%v",
+				tag, r.URL.Path, resp.StatusCode, attempt+1, maxRetries+1,
+				headerWait.Round(time.Millisecond))
+		}
+		// The body is wrapped so the stream's ending (clean, silent-gap idle
+		// kill, or upstream wall-clock cut) is measurable instead of only
+		// surfacing as goproxy's stderr WARN.
 		if isStream || resp.Header.Get("Content-Type") == "text/event-stream" {
+			// 流式：body 是活的，本次尝试的 context 绝不能取消（上面也没给它 deadline）
+			resp.Body = watchStream(tag, r.URL.Path, resp.Header.Get("Content-Type"),
+				resp.StatusCode, len(bodyBytes), resp.Body)
 			return resp, nil
 		}
 
 		if resp.StatusCode >= 500 {
 			io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			resp.Body.Close()
+			cancelAttempt() // 头尾都收完了，这时候取消才安全
 			lastErr = fmt.Errorf("API error (status %d)", resp.StatusCode)
 			continue
 		}
 
 		body, readErr := io.ReadAll(resp.Body)
 		resp.Body.Close()
+		// 关键：必须在 ReadAll 之后才取消。曾经在 RoundTrip 一返回就 cancel，
+		// 结果把还在读的响应体掐成 "truncated upstream response: context canceled"。
+		cancelAttempt()
 		if readErr != nil {
 			lastErr = fmt.Errorf("truncated upstream response: %w", readErr)
 			continue
