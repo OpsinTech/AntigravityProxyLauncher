@@ -2,7 +2,7 @@
 
 **把 Antigravity / Claude Code 里的 Claude 调用，按规则转译到你自选的模型厂商**（DeepSeek、OfoxAI、CodeBuddy、TokenRouter、本地 Ollama/vLLM/LM Studio）——同一套对话、同一个客户端，账单换成另一家的。
 
-当前版本：**3.0.0**（[发布说明](release-notes/v3.0.0-macos.md) · [设计文档](docs/design/2026-12-no-injection-model-routing.md)）
+当前版本：**3.0.2**（[发布说明](release-notes/v3.0.2-macos.md) · [设计文档](docs/design/2026-12-no-injection-model-routing.md)）
 
 代理是手段，不是目的：Launcher 起一个本地 MITM 网关（`127.0.0.1:18081`），把目标应用发出的 AI 请求接住、识别模型、按你的规则转译成目标厂商的格式，再转发出去。至于「怎么让应用的请求走到这个网关」——3.0.0 只做启动时注入，不改文件、不重签名，这一节已经退化成一行环境变量。
 
@@ -48,7 +48,7 @@ cloudcode-pa.googleapis.com                    daily-cloudcode-pa.googleapis.com
 
 原因很简单：Antigravity 2.39 起，Go 写的 `language_server` 自己会解代理（环境变量 → `scutil` → 直连）；IDE 是 VS Code 分支，读它自己的 `http.proxy`。既然目标已经认配置，注入层就没有意义了——**这一节的复杂度归零，项目的重点才完整地落到模型映射上**。
 
-**作用域只有那一个进程**，所以不会和 aTrust / Tailscale / Clash 的系统级代理打架——这也是本项目一开始就不做全局代理的原因。
+**作用域只有那一个进程**，所以不会和 aTrust / Tailscale / Clash 的系统级代理打架——这也是本项目一开始就不做全局代理的原因。（Gemini 原生版是例外：它不改系统设置，只在自身配置目录启用 argo 代理解析，让 argo 走已有的系统代理，见支持矩阵。）
 
 ---
 
@@ -58,6 +58,7 @@ cloudcode-pa.googleapis.com                    daily-cloudcode-pa.googleapis.com
 |---|---|---|---|
 | Antigravity | 启动时注入 `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` + CA 变量 | **≥ 2.39** | 无 |
 | Antigravity IDE | 写入它自己的 `settings.json`（`http.proxy` / `http.proxySupport` / `http.proxyStrictSSL`） | **≥ 2.10** | 仅 IDE 的 `settings.json` |
+| Gemini 桌面应用 | 启动前在 Gemini 的 `sys_preferences.json` 启用 argo 代理解析，不注入网关环境变量、不依赖网关在线（[登录排查文档](docs/gemini_desktop_login_proxy.md)）；流量走系统 HTTP 代理，不经本地网关、不做模型映射 | 1.159 实测 | 仅 Gemini 的 `sys_preferences.json` |
 | `agy` CLI | 生成 wrapper：`exec` 前 export 代理变量 | 任意 | `~/.antigravity/antigravity/bin/` |
 | `codex` CLI | 随后版本支持（当前为占位） | — | — |
 
@@ -84,7 +85,7 @@ cloudcode-pa.googleapis.com                    daily-cloudcode-pa.googleapis.com
 
 | 标签页 | 说明 |
 |---|---|
-| 模型映射 | **核心页**：厂商与 API Key、源模型 → 目标模型规则、五档分流、关键词路由，内置 DeepSeek / OfoxAI / CodeBuddy / TokenRouter 与本地 Ollama / vLLM / LM Studio |
+| 模型映射 | **核心页**：厂商与 API Key、源模型 → 目标模型固定映射规则，内置 DeepSeek / OfoxAI / CodeBuddy / TokenRouter 与本地 Ollama / vLLM / LM Studio |
 | 运行状态 | 四个目标的状态总览与启停：Antigravity / IDE 直接启停，CLI 生成 wrapper 并验证 |
 | 代理设置 | 上游节点（socks5 / http）、连通性检测、日志级别、模型映射总开关 |
 | 系统诊断 | 网关状态、CA 信任库、所有日志与配置路径（可复制 / Finder 定位） |

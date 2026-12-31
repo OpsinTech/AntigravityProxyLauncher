@@ -8,6 +8,7 @@ enum TargetType {
 enum TargetApp: String, Codable, CaseIterable, Identifiable {
     case antigravity
     case antigravityIDE
+    case gemini
     case agy
     case codex
 
@@ -15,7 +16,7 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
 
     var targetType: TargetType {
         switch self {
-        case .antigravity, .antigravityIDE: return .appBundle
+        case .antigravity, .antigravityIDE, .gemini: return .appBundle
         case .agy, .codex: return .cliBinary
         }
     }
@@ -24,6 +25,7 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .antigravity: return "ANTIGRAVITY"
         case .antigravityIDE: return "ANTIGRAVITY_IDE"
+        case .gemini: return "GEMINI"
         case .agy: return "CLI"
         case .codex: return "CODEX"
         }
@@ -35,7 +37,7 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
     var sourceType: String? {
         switch self {
         case .codex: return nil
-        case .antigravity, .antigravityIDE, .agy: return "google"
+        case .antigravity, .antigravityIDE, .gemini, .agy: return "google"
         }
     }
 
@@ -43,6 +45,7 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .antigravity: return "gauge.with.needle"
         case .antigravityIDE: return "macwindow.badge.plus"
+        case .gemini: return "sparkles"
         case .agy: return "terminal.fill"
         case .codex: return "cube.fill"
         }
@@ -52,6 +55,7 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .antigravity: return "Antigravity"
         case .antigravityIDE: return "Antigravity IDE"
+        case .gemini: return "Gemini"
         case .agy: return "Agy CLI"
         case .codex: return "Codex"
         }
@@ -61,6 +65,7 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .antigravity: return "com.google.antigravity"
         case .antigravityIDE: return "com.google.antigravity-ide"
+        case .gemini: return "com.google.GeminiMacOS"
         case .agy, .codex: return ""
         }
     }
@@ -69,6 +74,7 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .antigravity: return "/Applications/Antigravity.app"
         case .antigravityIDE: return "/Applications/Antigravity IDE.app"
+        case .gemini: return "/Applications/Gemini.app"
         case .agy: return "~/.local/bin/agy"
         case .codex: return "~/.local/bin/codex"
         }
@@ -89,7 +95,7 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         // Only the Electron targets may receive these flags.
         case .antigravity, .antigravityIDE:
             return ["--use-mock-keychain", "--password-store=basic"]
-        case .agy, .codex:
+        case .gemini, .agy, .codex:
             return []
         }
     }
@@ -109,7 +115,12 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
                 "HTTP_PROXY": "http://127.0.0.1:18081",
                 "NO_PROXY": "127.0.0.1,localhost"
             ]
-        case .agy, .codex:
+        case .gemini, .agy, .codex:
+            // Gemini 原生 App 的 argo（libcurl / gRPC）不读 HTTPS_PROXY/HTTP_PROXY：
+            // 它只在自己的 proxy resolver 启用后才走 macOS 系统代理（见
+            // LaunchService.prepareGeminiArgoPreferences）。原生 Gemini 只用
+            // Google 自己的模型，不参与模型路由，因此不注入指向 18081 的变量，
+            // 也不依赖网关是否健康。
             return [:]
         }
     }
@@ -119,6 +130,7 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .antigravity: return "Antigravity"
         case .antigravityIDE: return "Electron"
+        case .gemini: return "Gemini"
         case .agy: return "agy"
         case .codex: return "codex"
         }
@@ -138,6 +150,8 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
             return [
                 "com.google.antigravity-ide.helper"
             ]
+        case .gemini:
+            return ["com.google.GeminiMacOS.launcher"]
         case .agy, .codex:
             return []
         }
@@ -183,7 +197,7 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .agy:
             return ["AGY_CLI_DISABLE_AUTO_UPDATE": "1"]
-        case .antigravity, .antigravityIDE, .codex:
+        case .antigravity, .antigravityIDE, .gemini, .codex:
             return [:]
         }
     }

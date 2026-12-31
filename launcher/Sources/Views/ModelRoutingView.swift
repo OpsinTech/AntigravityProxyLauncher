@@ -9,7 +9,6 @@ struct ModelRoutingView: View {
     @State private var isModelRoutingExpanded = true
     @State private var isProvidersExpanded = true
     @State private var isRoutingRulesExpanded = true
-    @State private var isLLMRouterExpanded = true
 
     private var isModelRoutingEnabled: Bool {
         appState.proxyConfigDraft.mitm?.modelRoutingEnabled ?? false
@@ -22,7 +21,6 @@ struct ModelRoutingView: View {
 
                 if isModelRoutingEnabled {
                     modelRoutingBusinessSection
-                    llmRouterSection
                     controlSection
                 } else {
                     disabledBanner
@@ -221,213 +219,6 @@ struct ModelRoutingView: View {
                         .innerPanelStyle()
                     }
                     .padding(.top, 4)
-                }
-            }
-        }
-    }
-
-    // MARK: - LLMRouter Section
-
-    private var llmRouterSection: some View {
-        let hasLLMRouterRules = appState.modelRoutingConfig.routingRules.contains { $0.targetProviderID == LLMRouterProviderID }
-        let isRouterEnabled = appState.modelRoutingConfig.llmRouter?.enabled ?? false
-        let ruleCount = appState.modelRoutingConfig.llmRouter?.rules.count ?? 0
-
-        return CollapsibleCard(
-            icon: "shuffle",
-            accentColor: .purple,
-            title: "LLM Router（关键词路由）",
-            subtitle: "根据请求 Prompt 关键词，智能分流路由至不同目标模型",
-            badgeText: isRouterEnabled ? "已启用 · \(ruleCount) 规则" : "未开启",
-            isExpanded: $isLLMRouterExpanded,
-            headerTrailing: {
-                Toggle("", isOn: Binding(
-                    get: { appState.modelRoutingConfig.llmRouter?.enabled ?? false },
-                    set: { isOn in
-                        if isOn {
-                            if appState.modelRoutingConfig.llmRouter == nil {
-                                appState.modelRoutingConfig.llmRouter = ModelRoutingConfig.LLMRouterConfig()
-                            }
-                            appState.modelRoutingConfig.llmRouter?.enabled = true
-                        } else {
-                            appState.modelRoutingConfig.llmRouter?.enabled = false
-                        }
-                    }
-                ))
-                .toggleStyle(.switch)
-                .labelsHidden()
-            }
-        ) {
-            VStack(alignment: .leading, spacing: 16) {
-                if !hasLLMRouterRules {
-                    HStack(spacing: 8) {
-                        Image(systemName: "info.circle")
-                            .foregroundStyle(.secondary)
-                        Text("在上方「模型路由映射规则」中将目标服务商选择为「LLM Router」后，请求将进入关键词路由子系统。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(10)
-                    .background(Color.secondary.opacity(0.06))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                } else if !isRouterEnabled {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text("已有规则映射到 LLM Router，但尚未开启此功能开关。开启后将按关键词分流。")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-                    .padding(10)
-                    .background(Color.orange.opacity(0.08))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                } else {
-                    HStack(spacing: 8) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(.purple)
-                        Text("根据请求 Prompt 中的关键词自动匹配并路由至目标模型；未命中时使用下方默认模型。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                if isRouterEnabled {
-                    // Default model section
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("默认模型（未命中关键词时使用）")
-                            .font(.caption)
-                            .bold()
-                            .foregroundStyle(.secondary)
-
-                        HStack(spacing: 12) {
-                            Picker("默认厂家", selection: Binding(
-                                get: { appState.modelRoutingConfig.llmRouter?.defaultProviderID ?? "" },
-                                set: { newID in
-                                    appState.modelRoutingConfig.llmRouter?.defaultProviderID = newID
-                                    if let p = appState.modelRoutingConfig.providers.first(where: { $0.id == newID && $0.enabled }),
-                                       !p.models.isEmpty {
-                                        appState.modelRoutingConfig.llmRouter?.defaultModel = p.models[0]
-                                    } else {
-                                        appState.modelRoutingConfig.llmRouter?.defaultModel = ""
-                                    }
-                                }
-                            )) {
-                                Text("选择厂家").tag("")
-                                ForEach(appState.modelRoutingConfig.providers.filter(\.enabled)) { p in
-                                    Text(p.name).tag(p.id)
-                                }
-                            }
-                            .labelsHidden()
-                            .frame(width: 160)
-
-                            let defaultPID = appState.modelRoutingConfig.llmRouter?.defaultProviderID ?? ""
-                            if let provider = appState.modelRoutingConfig.providers.first(where: { $0.id == defaultPID && $0.enabled }) {
-                                Picker("默认模型", selection: Binding(
-                                    get: { appState.modelRoutingConfig.llmRouter?.defaultModel ?? "" },
-                                    set: { appState.modelRoutingConfig.llmRouter?.defaultModel = $0 }
-                                )) {
-                                    Text("选择模型").tag("")
-                                    ForEach(provider.models, id: \.self) { m in
-                                        Text(m).tag(m)
-                                    }
-                                }
-                                .labelsHidden()
-                                .frame(width: 200)
-                            } else {
-                                Spacer().frame(width: 200)
-                            }
-                        }
-                        .padding(10)
-                        .background(LauncherTheme.insetBackground)
-                        .clipShape(RoundedRectangle(cornerRadius: LauncherTheme.innerCornerRadius))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: LauncherTheme.innerCornerRadius)
-                                .stroke(LauncherTheme.subtleBorder, lineWidth: 1)
-                        )
-                    }
-
-                    Divider()
-                        .opacity(0.5)
-
-                    // Keyword rules
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("关键词路由规则")
-                            .font(.caption)
-                            .bold()
-                            .foregroundStyle(.secondary)
-
-                        // Header
-                        HStack(spacing: 8) {
-                            Text("关键词（逗号分隔）")
-                                .font(.caption)
-                                .bold()
-                                .foregroundStyle(.secondary)
-                                .frame(width: 200, alignment: .leading)
-                            Text("匹配模式")
-                                .font(.caption)
-                                .bold()
-                                .foregroundStyle(.secondary)
-                                .frame(width: 90, alignment: .leading)
-                            Text("目标厂家")
-                                .font(.caption)
-                                .bold()
-                                .foregroundStyle(.secondary)
-                                .frame(width: 120, alignment: .leading)
-                            Text("目标模型")
-                                .font(.caption)
-                                .bold()
-                                .foregroundStyle(.secondary)
-                                .frame(width: 160, alignment: .leading)
-                            Spacer().frame(width: 24)
-                        }
-                        .padding(.horizontal, 8)
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            let rulesBinding = Binding<[ModelRoutingConfig.LLMRouterRule]>(
-                                get: { appState.modelRoutingConfig.llmRouter?.rules ?? [] },
-                                set: { appState.modelRoutingConfig.llmRouter?.rules = $0 }
-                            )
-                            let currentRules = appState.modelRoutingConfig.llmRouter?.rules ?? []
-                            ForEach(rulesBinding) { $rule in
-                                let ruleID = $rule.wrappedValue.id
-                                LLMRouterRuleRow(
-                                    rule: $rule,
-                                    allProviders: appState.modelRoutingConfig.providers,
-                                    onDelete: {
-                                        appState.modelRoutingConfig.llmRouter?.rules.removeAll { $0.id == ruleID }
-                                    }
-                                )
-                                if ruleID != currentRules.last?.id {
-                                    Divider().opacity(0.3)
-                                }
-                            }
-
-                            Button(action: {
-                                appState.modelRoutingConfig.llmRouter?.rules.append(
-                                    ModelRoutingConfig.LLMRouterRule()
-                                )
-                            }) {
-                                HStack(spacing: 6) {
-                                    Spacer()
-                                    Image(systemName: "plus.circle")
-                                    Text("添加关键词规则")
-                                    Spacer()
-                                }
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 8)
-                                        .stroke(style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
-                                        .foregroundStyle(.secondary.opacity(0.5))
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .padding(.top, 4)
-                        }
-                        .innerPanelStyle()
-                    }
                 }
             }
         }
@@ -1154,9 +945,7 @@ struct RoutingRuleRow: View {
                         rule.options = nil
                     }
                     rule.targetProviderID = normalized
-                    if newID == LLMRouterProviderID {
-                        rule.targetModel = nil
-                    } else if let provider = allProviders.first(where: { $0.id == newID && $0.enabled }),
+                    if let provider = allProviders.first(where: { $0.id == newID && $0.enabled }),
                        !provider.models.isEmpty {
                         rule.targetModel = provider.models[0]
                     } else {
@@ -1168,18 +957,11 @@ struct RoutingRuleRow: View {
                 ForEach(allProviders.filter(\.enabled)) { p in
                     Text(p.name).tag(p.id)
                 }
-                Divider()
-                Text("LLM Router").tag(LLMRouterProviderID)
             }
             .labelsHidden()
             .frame(width: 130)
 
-            if rule.targetProviderID == LLMRouterProviderID {
-                Text("关键词路由")
-                    .font(.caption)
-                    .foregroundStyle(.purple)
-                    .frame(width: 170)
-            } else if let pid = rule.targetProviderID,
+            if let pid = rule.targetProviderID,
                let provider = allProviders.first(where: { $0.id == pid && $0.enabled }) {
                 Picker("模型", selection: Binding(
                     get: { rule.targetModel ?? "" },
@@ -1266,86 +1048,6 @@ struct RoutingRuleRow: View {
                 rule.options = options.isEmpty ? nil : options
             }
         )
-    }
-}
-
-// MARK: - LLMRouter Rule Row
-
-struct LLMRouterRuleRow: View {
-    @Binding var rule: ModelRoutingConfig.LLMRouterRule
-    let allProviders: [ModelRoutingConfig.ProviderConfig]
-    @State private var keywordsText: String = ""
-    var onDelete: () -> Void
-
-    var body: some View {
-        HStack(spacing: 8) {
-            // Keywords input
-            TextField("前端,React,Vue", text: $keywordsText)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(.caption, design: .monospaced))
-                .frame(width: 200)
-                .onChange(of: keywordsText) { newValue in
-                    rule.keywords = newValue
-                        .components(separatedBy: CharacterSet(charactersIn: ",，、;| \t\n"))
-                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                        .filter { !$0.isEmpty }
-                }
-
-            // Match mode
-            Picker("匹配模式", selection: $rule.matchMode) {
-                Text("任一").tag("any")
-                Text("全部").tag("all")
-            }
-            .labelsHidden()
-            .frame(width: 90)
-
-            // Target provider
-            Picker("厂家", selection: $rule.targetProviderID) {
-                Text("选择").tag("")
-                ForEach(allProviders.filter(\.enabled)) { p in
-                    Text(p.name).tag(p.id)
-                }
-                Divider()
-                Text("Gemini（内置）").tag(GeminiBuiltinProviderID)
-            }
-            .labelsHidden()
-            .frame(width: 120)
-
-            // Target model
-            if rule.targetProviderID == GeminiBuiltinProviderID {
-                Picker("模型", selection: $rule.targetModel) {
-                    Text("选择").tag("")
-                    ForEach(GeminiBuiltinModels) { m in
-                        Text(m.displayName).tag(m.id)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 160)
-            } else if let provider = allProviders.first(where: { $0.id == rule.targetProviderID && $0.enabled }) {
-                Picker("模型", selection: $rule.targetModel) {
-                    Text("选择").tag("")
-                    ForEach(provider.models, id: \.self) { m in
-                        Text(m).tag(m)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 160)
-            } else {
-                Spacer().frame(width: 160)
-            }
-
-            Button(action: onDelete) {
-                Image(systemName: "xmark.circle.fill")
-            }
-            .iconButtonStyle()
-            .help("删除此规则")
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 3)
-        .padding(.horizontal, 4)
-        .onAppear {
-            keywordsText = rule.keywords.joined(separator: ",")
-        }
     }
 }
 

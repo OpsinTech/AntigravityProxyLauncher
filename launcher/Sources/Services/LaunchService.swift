@@ -123,33 +123,39 @@ final class LaunchService {
             throw LaunchError.appBundleLaunchFailed("目标应用已在运行（未接入网关），请先关闭再启动")
         }
 
-        if let unhealthy = await gatewayUnreachableReason() {
+        // Gemini 原生版不参与模型路由，靠系统代理即可，不需要网关在线，
+        // 也不注入指向网关的环境变量（见 prepareGeminiArgoPreferences）。
+        let isGemini = activeApp == .gemini
+        if !isGemini, let unhealthy = await gatewayUnreachableReason() {
             throw LaunchError.appBundleLaunchFailed(unhealthy)
         }
 
         prepareIDEProxySettings()
+        prepareGeminiArgoPreferences()
 
         var env = ProcessInfo.processInfo.environment
-        // 继承来的代理变量一律清掉再重设：残留的 ALL_PROXY / 小写变体
-        // 会让 Go 走与这里不一致的链路，排查时极难定位。
-        for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy",
-                    "DYLD_INSERT_LIBRARIES"] {
-            env.removeValue(forKey: key)
-        }
-        for (key, value) in activeApp.environmentVariables {
-            env[key] = value
-        }
-        env["NO_PROXY"] = Self.gatewayBypassList
+        if !isGemini {
+            // 继承来的代理变量一律清掉再重设：残留的 ALL_PROXY / 小写变体
+            // 会让 Go 走与这里不一致的链路，排查时极难定位。
+            for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy",
+                        "DYLD_INSERT_LIBRARIES"] {
+                env.removeValue(forKey: key)
+            }
+            for (key, value) in activeApp.environmentVariables {
+                env[key] = value
+            }
+            env["NO_PROXY"] = Self.gatewayBypassList
 
-        // SSL_CERT_FILE 是替换语义：只放网关 CA 会让 oauth2.googleapis.com 等真实站点全部
-        // 校验失败。拿不到系统根时宁可不设，让 Go 回退系统信任库。
-        if let combinedCAPath = ensureCombinedCABundle() {
-            env["SSL_CERT_FILE"] = combinedCAPath
-        }
-        let goproxyCAPath = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config/antigravity/goproxy_ca.pem").path
-        if FileManager.default.fileExists(atPath: goproxyCAPath) {
-            env["NODE_EXTRA_CA_CERTS"] = goproxyCAPath
+            // SSL_CERT_FILE 是替换语义：只放网关 CA 会让 oauth2.googleapis.com 等真实站点全部
+            // 校验失败。拿不到系统根时宁可不设，让 Go 回退系统信任库。
+            if let combinedCAPath = ensureCombinedCABundle() {
+                env["SSL_CERT_FILE"] = combinedCAPath
+            }
+            let goproxyCAPath = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".config/antigravity/goproxy_ca.pem").path
+            if FileManager.default.fileExists(atPath: goproxyCAPath) {
+                env["NODE_EXTRA_CA_CERTS"] = goproxyCAPath
+            }
         }
 
         let config = NSWorkspace.OpenConfiguration()
@@ -161,10 +167,44 @@ final class LaunchService {
         do {
             let app = try await NSWorkspace.shared.openApplication(at: bundleURL, configuration: config)
             self.activeAppPID = app.processIdentifier
+            if isGemini {
+                return "免修复直启：Gemini 已启用 argo 代理解析，走系统代理（不依赖本地网关）"
+            }
             let proxy = activeApp.environmentVariables["HTTPS_PROXY"] ?? "未设置"
             return "免修复直启：已注入 HTTPS_PROXY=\(proxy)，SSL_CERT_FILE=\(env["SSL_CERT_FILE"] != nil ? "已就绪" : "未找到合并信任库")"
         } catch {
             throw LaunchError.appBundleLaunchFailed("启动失败: \(error.localizedDescription)")
+        }
+    }
+
+    /// Gemini 原生版用内嵌的 Google argo（libcurl）做 OAuth 换票，它不看 `HTTPS_PROXY`：
+    /// 只有 argo 自己的 proxy resolver 启用时，才会去读 macOS 系统代理。开关是 argo 的
+    /// `sys_preferences.json`（位于 Gemini 的 Application Support 目录）。
+    /// 只注入环境变量不够——token exchange 仍会 DIRECT 到 www.googleapis.com 超时。
+    /// 这里做合并写入，保留其它已有字段；文件存在但不是 JSON 对象时不覆盖，只记日志。
+    private func prepareGeminiArgoPreferences() {
+        guard FileSystemPaths.activeApp == .gemini else { return }
+        let dir = FileSystemPaths.userConfigRoot
+        let fileURL = dir.appendingPathComponent("sys_preferences.json")
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            var prefs: [String: Any] = [:]
+            if let data = try? Data(contentsOf: fileURL), !data.isEmpty {
+                guard let existing = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    LauncherLogger.warn("Gemini argo 配置不是 JSON 对象，未覆盖：\(fileURL.path)")
+                    return
+                }
+                prefs = existing
+            }
+            // argo 读取这两个键：EnableProxyResolver 打开代理解析；
+            // DirectConnection 若为 true 会让它直接跳过解析，必须保持 false。
+            prefs["EnableProxyResolver"] = true
+            prefs["DirectConnection"] = false
+            let data = try JSONSerialization.data(withJSONObject: prefs, options: [.prettyPrinted, .sortedKeys])
+            try data.write(to: fileURL, options: .atomic)
+            LauncherLogger.info("Gemini argo 代理已启用：\(fileURL.path)")
+        } catch {
+            LauncherLogger.warn("Gemini argo 代理配置写入失败：\(error.localizedDescription)")
         }
     }
 

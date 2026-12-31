@@ -1149,8 +1149,10 @@ private struct OverviewView: View {
         switch appState.selectedApp {
         case .antigravityIDE:
             return "IDE 的模型请求走 Electron 网络栈，不读环境变量；启动时会把 http.proxy 写进 IDE 的 settings.json（只影响该 IDE，不动系统代理），因此不需要 dylib 注入。版本 \(version) 已实机验证。"
+        case .gemini:
+            return "Gemini 是原生应用，OAuth 换 token 和聊天请求由内置 argo 网络栈发出，不读 HTTPS_PROXY / HTTP_PROXY。点「启动应用」会在 Gemini 自己的 sys_preferences.json 启用 argo 代理解析，让它走 macOS 系统代理（不需要 TUN，也不依赖本地网关）；原生 Gemini 只用 Google 自己的模型，不参与模型路由，不需要 dylib 注入。版本 \(version)。"
         default:
-            return "当前版本 \(version) 的模型请求直接读环境变量代理，点「启动应用」即可接入网关；dylib 注入只对 Gemini、CLI 工具和 2.39 以下的旧版本需要。"
+            return "当前版本 \(version) 的模型请求直接读环境变量代理，点「启动应用」即可接入网关；dylib 注入只对 CLI 工具和 2.39 以下的旧版本需要。"
         }
     }
 

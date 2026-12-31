@@ -57,6 +57,10 @@ enum ProxyDeliveryMode {
             case .antigravityIDE:
                 let minimum = ideProxySettingsMinVersion
                 return (parsed.major, parsed.minor) >= (minimum.major, minimum.minor)
+            case .gemini:
+                // 原生 Gemini App：启动前写入 sys_preferences.json 启用 argo 代理解析，
+                // 走 macOS 系统代理；不注入网关环境变量，与版本号无关，不设门槛。
+                return true
             default:
                 let minimum = environmentOnlyMinVersion
                 return (parsed.major, parsed.minor) >= (minimum.major, minimum.minor)

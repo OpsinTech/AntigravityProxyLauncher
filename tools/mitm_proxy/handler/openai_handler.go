@@ -104,7 +104,7 @@ func (h *OpenAIHandler) Handle(r *http.Request, ctx *goproxy.ProxyCtx) (*http.Re
 
 	var targetProviderID, targetModel string
 	if rule != nil {
-		targetProviderID, targetModel = rc.ResolveLLMRouterTarget(rule, bodyBytes, "openai")
+		targetProviderID, targetModel = rule.TargetProviderID, rule.TargetModel
 	} else {
 		// Direct model match: check if requested model matches any enabled provider's model (e.g. CodeBuddy's glm-5.2)
 		for _, p := range rc.Providers {

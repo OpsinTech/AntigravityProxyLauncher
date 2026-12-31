@@ -12,14 +12,16 @@ import (
 	"github.com/KevinLiangX/AntigravityProxyLauncher/mitm_proxy/provider"
 )
 
-// LLMRouterSpecialID is the special target_provider_id that triggers LLMRouter routing.
-const LLMRouterSpecialID = "llm_router"
-
 // GeminiBuiltinProviderID is the special target_provider_id that routes the request
 // to the app's built-in Gemini backend (passthrough with model substitution).
 // The request keeps the original Google authentication and Gemini wrapped format;
 // no third-party provider config or API key is required.
 const GeminiBuiltinProviderID = "gemini_builtin"
+
+// removedLLMRouterTargetID is the retired LLMRouter virtual provider ID.
+// Old config files may still contain routing rules targeting it; those rules
+// are skipped so requests fall through to direct model/provider matching.
+const removedLLMRouterTargetID = "llm_router"
 
 // ProviderEntry describes a single AI provider for routing configuration.
 type ProviderEntry struct {
@@ -33,9 +35,7 @@ type ProviderEntry struct {
 	Options     map[string]string `json:"options,omitempty"`
 }
 
-// RoutingRule maps a source model to a target provider+model.
-// When TargetProviderID == "llm_router", the request enters the LLMRouter
-// keyword-based routing subsystem instead of going to a fixed model.
+// RoutingRule maps a source model to a fixed target provider+model.
 type RoutingRule struct {
 	SourceModelPattern string `json:"source_model_pattern"`
 	SourceType         string `json:"source_type,omitempty"`
@@ -49,43 +49,17 @@ type RoutingRule struct {
 	Options map[string]string `json:"options,omitempty"`
 }
 
-// LLMRouterRule defines a keyword-based routing rule within the LLMRouter.
-type LLMRouterRule struct {
-	Keywords  []string `json:"keywords"`
-	MatchMode string   `json:"match_mode,omitempty"` // "any" (default) or "all"
-	// Tier 让规则按"结构事实档位"命中，而不是按关键词。
-	// 取值见 routing_signals.go 的 RouteTier：cheap / mid / strong / long / vision。
-	// 与 Keywords 互斥：带 Tier 的规则不参与关键词匹配。
-	Tier             string `json:"tier,omitempty"`
-	TargetModel      string `json:"target_model"`
-	TargetProviderID string `json:"target_provider_id"`
-	Enabled          bool   `json:"enabled"`
-}
-
-// LLMRouterConfig holds the LLMRouter configuration.
-// The Enabled field is only used by the UI to control visibility of the
-// LLMRouter config section; at runtime, once a routing rule targets
-// "llm_router", the LLMRouter is implicitly active.
-type LLMRouterConfig struct {
-	Enabled           bool            `json:"enabled"`
-	DefaultModel      string          `json:"default_model"`
-	DefaultProviderID string          `json:"default_provider_id"`
-	Rules             []LLMRouterRule `json:"rules"`
-}
-
 // ModelRouting holds the complete routing configuration.
 type ModelRouting struct {
-	Version   string           `json:"version"`
-	Providers []ProviderEntry  `json:"providers"`
-	Rules     []RoutingRule    `json:"routing_rules"`
-	LLMRouter *LLMRouterConfig `json:"llm_router,omitempty"`
+	Version   string          `json:"version"`
+	Providers []ProviderEntry `json:"providers"`
+	Rules     []RoutingRule   `json:"routing_rules"`
 }
 
 // RoutingConfig holds routing rules and provider entries for handler usage.
 type RoutingConfig struct {
 	Rules     []RoutingRule
 	Providers []ProviderEntry
-	LLMRouter *LLMRouterConfig
 }
 
 // FindMatchingRule finds the first enabled rule matching the given model name and optional source type.
@@ -99,6 +73,9 @@ func (c *RoutingConfig) FindMatchingRule(model string, sourceType string) *Routi
 			continue
 		}
 		if !c.Rules[i].Enabled {
+			continue
+		}
+		if c.Rules[i].TargetProviderID == removedLLMRouterTargetID {
 			continue
 		}
 		if !ruleMatchesSourceType(c.Rules[i], sourceType) {
@@ -116,6 +93,9 @@ func (c *RoutingConfig) FindMatchingRule(model string, sourceType string) *Routi
 		if !c.Rules[i].Enabled {
 			continue
 		}
+		if c.Rules[i].TargetProviderID == removedLLMRouterTargetID {
+			continue
+		}
 		if !ruleMatchesSourceType(c.Rules[i], sourceType) {
 			continue
 		}
@@ -124,134 +104,6 @@ func (c *RoutingConfig) FindMatchingRule(model string, sourceType string) *Routi
 		}
 	}
 	return nil
-}
-
-// FindLLMRouterMatch matches the request content against LLMRouter keyword rules.
-// Returns the matched rule, or nil if no rule matches (caller should use default).
-// The LLMRouter is considered active as long as it exists — there is no runtime
-// "enabled" check; the Enabled field is purely a UI concern.
-func (c *RoutingConfig) FindLLMRouterMatch(content string) *LLMRouterRule {
-	if c.LLMRouter == nil {
-		return nil
-	}
-	contentLower := strings.ToLower(content)
-	if contentLower == "" {
-		return nil
-	}
-	for i := range c.LLMRouter.Rules {
-		rule := &c.LLMRouter.Rules[i]
-		if !rule.Enabled || len(rule.Keywords) == 0 {
-			continue
-		}
-		mode := rule.MatchMode
-		if mode == "" {
-			mode = "any"
-		}
-		if matchKeywords(rule.Keywords, contentLower, mode) {
-			return rule
-		}
-	}
-	return nil
-}
-
-// GetLLMRouterDefault returns the default provider+model for LLMRouter.
-// Returns empty strings if LLMRouter is not configured.
-func (c *RoutingConfig) GetLLMRouterDefault() (providerID string, model string) {
-	if c.LLMRouter == nil {
-		return "", ""
-	}
-	return c.LLMRouter.DefaultProviderID, c.LLMRouter.DefaultModel
-}
-
-// ResolveLLMRouterTarget checks if a routing rule targets the LLMRouter.
-// If it does, it resolves the actual provider+model via keyword matching
-// (falling back to the LLMRouter default). If the rule targets a concrete
-// provider, the original values are returned unchanged.
-// gemini_builtin is honored only for Gemini-format requests: it carries the
-// IDE's Google auth and Gemini wrapped format, so exposing it to OpenAI- or
-// Anthropic-format clients would end in "provider not configured". Those
-// formats skip such keyword matches and fall through to the default.
-// Returns empty strings if LLMRouter resolution fails (no match + no default),
-// signaling the caller to passthrough.
-func (c *RoutingConfig) ResolveLLMRouterTarget(rule *RoutingRule, bodyBytes []byte, format string) (providerID string, model string) {
-	if rule.TargetProviderID != LLMRouterSpecialID {
-		return rule.TargetProviderID, rule.TargetModel
-	}
-	// Only match against the LATEST user message to avoid false triggers from
-	// historical conversation context (e.g. a past message mentioning "CSS" or
-	// "前端" would otherwise route all subsequent requests to hy3).
-	// 先按"结构事实"判定档位：显式档位 > 图片 > 上下文超窗 > 范围词/设计词/琐碎词。
-	// 这些是请求本身能读到的确定信息，比关键词猜测可靠，因此排在关键词路由之前。
-	sig := ExtractRouteSignals(bodyBytes, format)
-	// 模型名后缀（如 `claude-sonnet-5-5@strong`）是客户端显式指定档位，
-	// 优先级高于任何自动判定，所以要在分类前塞进信号里。
-	if modelName := extractModelName(bodyBytes); modelName != "" {
-		if _, tier := ParseExplicitTier(modelName, nil); tier != "" {
-			sig.ExplicitTier = tier
-		}
-	}
-	decision := ClassifyRoute(sig)
-	log.Printf("[LLMRouter] Signals: tier=%s reason=%s tokens=%d turns=%d image=%t tools=%t",
-		decision.Tier, decision.Reason, sig.InputTokens, sig.HistoryTurns, sig.HasImage, sig.HasToolUse)
-	if tierRule := c.FindLLMRouterTierMatch(string(decision.Tier)); tierRule != nil {
-		if tierRule.TargetProviderID == GeminiBuiltinProviderID && format != "gemini" {
-			log.Printf("[LLMRouter] Tier rule %q targets %s (IDE-only), skipping for %s-format request",
-				decision.Tier, GeminiBuiltinProviderID, format)
-		} else {
-			log.Printf("[LLMRouter] Tier match %q -> provider=%s model=%s",
-				decision.Tier, tierRule.TargetProviderID, tierRule.TargetModel)
-			return tierRule.TargetProviderID, tierRule.TargetModel
-		}
-	}
-
-	content := ExtractLatestUserContent(bodyBytes, format)
-	log.Printf("[LLMRouter] Resolving target from latest user message, length=%d", len(content))
-	if matched := c.FindLLMRouterMatch(content); matched != nil {
-		if matched.TargetProviderID == GeminiBuiltinProviderID && format != "gemini" {
-			log.Printf("[LLMRouter] Keyword match %q targets %s (IDE-only), skipping for %s-format request, using default",
-				matched.Keywords, GeminiBuiltinProviderID, format)
-		} else {
-			log.Printf("[LLMRouter] Keyword match -> provider=%s model=%s", matched.TargetProviderID, matched.TargetModel)
-			return matched.TargetProviderID, matched.TargetModel
-		}
-	}
-	defProvider, defModel := c.GetLLMRouterDefault()
-	if defProvider != "" && defModel != "" {
-		log.Printf("[LLMRouter] No keyword match, using default -> provider=%s model=%s", defProvider, defModel)
-	}
-	return defProvider, defModel
-}
-
-// matchKeywords checks if content matches keywords by the given mode.
-func matchKeywords(keywords []string, contentLower string, mode string) bool {
-	flattened := make([]string, 0, len(keywords))
-	for _, kw := range keywords {
-		parts := strings.FieldsFunc(kw, func(r rune) bool {
-			return r == ',' || r == '，' || r == '、' || r == ';' || r == '；' || r == '|' || r == '\n' || r == '\t'
-		})
-		for _, p := range parts {
-			trimmed := strings.TrimSpace(p)
-			if trimmed != "" {
-				flattened = append(flattened, trimmed)
-			}
-		}
-	}
-
-	if len(flattened) == 0 {
-		return false
-	}
-
-	for _, kw := range flattened {
-		kwLower := strings.ToLower(kw)
-		matched := strings.Contains(contentLower, kwLower)
-		if mode == "any" && matched {
-			return true
-		}
-		if mode == "all" && !matched {
-			return false
-		}
-	}
-	return mode == "all"
 }
 
 // ruleMatchesSourceType returns true if the rule should be considered for the given source type.
@@ -328,7 +180,6 @@ func (m *ModelRouting) ToHandlerRoutingConfig() RoutingConfig {
 	return RoutingConfig{
 		Rules:     m.Rules,
 		Providers: m.Providers,
-		LLMRouter: m.LLMRouter,
 	}
 }
 
@@ -354,12 +205,8 @@ func LoadModelRouting() *ModelRouting {
 		return &ModelRouting{}
 	}
 
-	llmRouterRules := 0
-	if routing.LLMRouter != nil {
-		llmRouterRules = len(routing.LLMRouter.Rules)
-	}
-	log.Printf("[Config] Loaded model routing: %d providers, %d rules, llm_router=%v (%d keyword rules)",
-		len(routing.Providers), len(routing.Rules), routing.LLMRouter != nil, llmRouterRules)
+	log.Printf("[Config] Loaded model routing: %d providers, %d rules",
+		len(routing.Providers), len(routing.Rules))
 	return routing
 }
 

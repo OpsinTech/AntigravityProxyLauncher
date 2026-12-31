@@ -117,7 +117,7 @@ func (h *GeminiHandler) Handle(r *http.Request, ctx *goproxy.ProxyCtx) (*http.Re
 
 	var targetProviderID, targetModel string
 	if rule != nil {
-		targetProviderID, targetModel = rc.ResolveLLMRouterTarget(rule, bodyBytes, "gemini")
+		targetProviderID, targetModel = rule.TargetProviderID, rule.TargetModel
 	} else {
 		// Direct model match: check if requested model matches any enabled provider's model (e.g. CodeBuddy)
 		for _, p := range rc.Providers {
