@@ -199,9 +199,14 @@ func roundTripWithRetry(tag string, r *http.Request, bodyBytes []byte, ctx *gopr
 
 		attemptStart := time.Now()
 		resp, err := ctx.RoundTrip(r)
-		cancelAttempt()
+		// 这里绝不能立刻 cancelAttempt：RoundTrip 只等到响应头，attemptCtx
+		// 还挂在 resp.Body 上，提前取消会让控制类 RPC 的 io.ReadAll 直接
+		// 返回 context.Canceled（日志里的 "body read aborted" + 502），
+		// 登录链路上的 loadCodeAssist / fetchUserInfo / listExperiments 全挂。
+		// 取消点只在：出错、5xx 丢弃完 body、ReadAll 读完、空响应这几个分支。
 
 		if err != nil {
+			cancelAttempt()
 			lastErr = fmt.Errorf("roundtrip failed: %w", err)
 			retryable := isRetryablePassthroughError(err) || (controlRPC && isRetryableControlRPCTimeout(err))
 			// 头部等待超时、或本次尝试自己的短超时到期：只要客户端还在等，就换一条
@@ -226,6 +231,7 @@ func roundTripWithRetry(tag string, r *http.Request, bodyBytes []byte, ctx *gopr
 			continue
 		}
 		if resp == nil || resp.Body == nil {
+			cancelAttempt()
 			lastErr = fmt.Errorf("upstream returned empty response")
 			continue
 		}
@@ -243,9 +249,13 @@ func roundTripWithRetry(tag string, r *http.Request, bodyBytes []byte, ctx *gopr
 		// kill, or upstream wall-clock cut) is measurable instead of only
 		// surfacing as goproxy's stderr WARN.
 		if isStream || resp.Header.Get("Content-Type") == "text/event-stream" {
-			// 流式：body 是活的，本次尝试的 context 绝不能取消（上面也没给它 deadline）
-			resp.Body = watchStream(tag, r.URL.Path, resp.Header.Get("Content-Type"),
-				resp.StatusCode, len(bodyBytes), resp.Body)
+			// 流式：body 是活的，本次尝试的 context 绝不能取消（上面也没给它 deadline）。
+			// cancel 挂到 body 关闭上，保证任何分支都不泄漏 attemptCtx。
+			resp.Body = &cancelOnCloseBody{
+				ReadCloser: watchStream(tag, r.URL.Path, resp.Header.Get("Content-Type"),
+					resp.StatusCode, len(bodyBytes), resp.Body),
+				cancel: cancelAttempt,
+			}
 			return resp, nil
 		}
 
@@ -320,4 +330,18 @@ func passthroughWithRetry(tag string, r *http.Request, bodyBytes []byte, ctx *go
 		return r, goproxy.NewResponse(r, "text/plain", http.StatusBadGateway, "Upstream error")
 	}
 	return r, resp
+}
+
+// cancelOnCloseBody 在流式响应体关闭时释放本次尝试的 context。
+type cancelOnCloseBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *cancelOnCloseBody) Close() error {
+	err := b.ReadCloser.Close()
+	if b.cancel != nil {
+		b.cancel()
+	}
+	return err
 }

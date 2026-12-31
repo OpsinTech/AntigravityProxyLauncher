@@ -269,3 +269,61 @@ func TestRoundTripWithRetry_DoesNotRetry5xxWhenClientGone(t *testing.T) {
 		t.Fatalf("canceled client must not be retried: attempts = %d, want <= 1", calls)
 	}
 }
+
+// ctxCheckedBody 在每次 Read 时检查请求 context 是否已被取消：真实上游连接
+// 在 context 取消后就会停止返回 body。
+type ctxCheckedBody struct {
+	ctx  context.Context
+	data []byte
+	off  int
+}
+
+func (b *ctxCheckedBody) Read(p []byte) (int, error) {
+	if b.off >= len(b.data) {
+		return 0, io.EOF
+	}
+	if err := b.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n := copy(p, b.data[b.off:])
+	b.off += n
+	return n, nil
+}
+
+func (b *ctxCheckedBody) Close() error { return nil }
+
+// 回归：控制类 RPC（loadCodeAssist / fetchUserInfo / listExperiments）的
+// per-attempt context 必须活到响应体读完。曾经 RoundTrip 一返回就
+// cancelAttempt()，读到的是 context.Canceled，网关回 502，Gemini 登录
+// 跳转后桌面端始终完成不了会话初始化。
+func TestRoundTripWithRetry_ControlRPC_AttemptContextAliveWhileReadingBody(t *testing.T) {
+	for _, path := range []string{
+		"/v1internal:loadCodeAssist",
+		"/v1internal:fetchUserInfo",
+		"/v1internal:listExperiments",
+	} {
+		t.Run(path, func(t *testing.T) {
+			req := httptest.NewRequest("POST", "https://daily-cloudcode-pa.googleapis.com"+path, strings.NewReader(`{}`))
+			ctx := &goproxy.ProxyCtx{RoundTripper: goproxy.RoundTripperFunc(func(r *http.Request, c *goproxy.ProxyCtx) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: 200,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       &ctxCheckedBody{ctx: r.Context(), data: []byte(`{"ok":true}`)},
+					Request:    r,
+				}, nil
+			})}
+
+			resp, err := roundTripWithRetry("Test", req, []byte(`{}`), ctx, passthroughMaxRetries)
+			if err != nil {
+				t.Fatalf("控制类 RPC 读体时 attempt context 被提前取消: %v", err)
+			}
+			if resp == nil || resp.StatusCode != 200 {
+				t.Fatalf("期望 200，实际 %+v", resp)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			if string(body) != `{"ok":true}` {
+				t.Fatalf("响应体被截断: %q", string(body))
+			}
+		})
+	}
+}

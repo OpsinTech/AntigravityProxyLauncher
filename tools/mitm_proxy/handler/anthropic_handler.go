@@ -82,7 +82,7 @@ func (h *AnthropicHandler) Handle(r *http.Request, ctx *goproxy.ProxyCtx) (*http
 
 	var targetProviderID, targetModel string
 	if rule != nil {
-		targetProviderID, targetModel = rc.ResolveLLMRouterTarget(rule, bodyBytes, "anthropic")
+		targetProviderID, targetModel = rule.TargetProviderID, rule.TargetModel
 	} else {
 		// Direct model match: check if requested model matches any enabled provider's model
 		for _, p := range rc.Providers {

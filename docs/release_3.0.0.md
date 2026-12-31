@@ -118,6 +118,8 @@ http=200  →  data: {"response":{"candidates":[{"content":{"parts":[{"text":"Hi
 
 ## 档位路由（routing_signals 接线）
 
+> 后续版本已**整体删除 LLMRouter**（关键词路由和档位路由都已移除）：`llm_router` 配置块、`tier` 规则以及目标为 `llm_router` 的模型映射规则都不再生效，网关只做源模型 → 目标模型的固定映射。以下保留 3.0.0 当时的设计记录。
+
 `llm_router` 原先只会按**关键词**猜用户在说什么；3.0.0 起先读**结构事实**，判断不了才退回关键词。
 
 判定顺序（越硬越靠前，命中即不再往下猜）：
@@ -141,8 +143,7 @@ http=200  →  data: {"response":{"candidates":[{"content":{"parts":[{"text":"Hi
   "default_model": "杭州DeepSeek1017",
   "rules": [
     { "tier": "long",   "target_provider_id": "local-vllm", "target_model": "杭州DeepSeek1017", "enabled": true },
-    { "tier": "strong", "target_provider_id": "local-vllm", "target_model": "北京DeepSeek1017", "enabled": true },
-    { "keywords": ["重构"], "target_provider_id": "local-vllm", "target_model": "杭州DeepSeek1017", "enabled": true }
+    { "tier": "strong", "target_provider_id": "local-vllm", "target_model": "北京DeepSeek1017", "enabled": true }
   ]
 }
 ```

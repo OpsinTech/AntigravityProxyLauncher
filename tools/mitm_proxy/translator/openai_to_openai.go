@@ -40,7 +40,7 @@ func (t *OpenAIToOpenAI) TranslateRequest(sourceReq []byte, targetModel string) 
 		return nil, fmt.Errorf("failed to parse OpenAI request: %w", err)
 	}
 
-	// Extract messages for the ProviderRequest (needed for LLMRouter keyword matching)
+	// Extract messages for the ProviderRequest
 	messages := extractMessagesForRouting(rawReq)
 
 	// Extract tools
@@ -77,7 +77,7 @@ func (t *OpenAIToOpenAI) TranslateRequest(sourceReq []byte, targetModel string) 
 }
 
 // extractMessagesForRouting extracts simplified messages from the raw request
-// for use by LLMRouter keyword matching. Only needs Role and text Content.
+// for the ProviderRequest. Only needs Role and text Content.
 func extractMessagesForRouting(rawReq map[string]interface{}) []provider.Message {
 	rawMsgs, ok := rawReq["messages"]
 	if !ok {

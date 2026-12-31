@@ -51,7 +51,7 @@ struct ProxyConfigService {
                 FileSystemPaths.activeApp = app
                 let oldFile: URL
                 switch app {
-                case .agy, .codex:
+                case .agy, .codex, .gemini:
                     oldFile = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/antigravity/proxy_config.json")
                 case .antigravity:
                     oldFile = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Antigravity/proxy_config.json")

@@ -1,8 +1,5 @@
 import Foundation
 
-/// LLMRouter 的虚拟 Provider ID，映射到此值时进入关键词路由子系统
-let LLMRouterProviderID = "llm_router"
-
 /// Gemini 内置 Provider ID：路由目标选择此值时，请求改 model 后直接走应用
 /// 自身的 Gemini 后端（透传），无需第三方 provider 配置或 API Key。
 let GeminiBuiltinProviderID = "gemini_builtin"
@@ -73,7 +70,6 @@ struct ModelRoutingConfig: Codable, Equatable {
     var version: String = "1.0"
     var providers: [ProviderConfig] = []
     var routingRules: [RoutingRule] = []
-    var llmRouter: LLMRouterConfig? = nil
 
     /// 确保内置服务商（DeepSeek / OfoxAI / CodeBuddy / TokenRouter）及三个本地模型服务（Ollama / vLLM / LM Studio）始终存在。
     /// 按 id 前缀去重：若用户已配置过，不再重复添加，因此不会覆盖用户在卡片里修改的 endpoint / 启用状态。
@@ -205,45 +201,10 @@ struct ModelRoutingConfig: Codable, Equatable {
         }
     }
 
-    /// LLMRouter 关键词路由规则
-    struct LLMRouterRule: Codable, Equatable, Identifiable {
-        var id: String = UUID().uuidString
-        var keywords: [String] = []
-        var matchMode: String = "any"  // "any" 或 "all"
-        var targetProviderID: String = ""
-        var targetModel: String = ""
-        var enabled: Bool = true
-
-        enum CodingKeys: String, CodingKey {
-            case id
-            case keywords
-            case matchMode = "match_mode"
-            case targetProviderID = "target_provider_id"
-            case targetModel = "target_model"
-            case enabled
-        }
-    }
-
-    /// LLMRouter 配置
-    struct LLMRouterConfig: Codable, Equatable {
-        var enabled: Bool = false
-        var defaultModel: String = ""
-        var defaultProviderID: String = ""
-        var rules: [LLMRouterRule] = []
-
-        enum CodingKeys: String, CodingKey {
-            case enabled
-            case defaultModel = "default_model"
-            case defaultProviderID = "default_provider_id"
-            case rules
-        }
-    }
-
     enum CodingKeys: String, CodingKey {
         case version
         case providers
         case routingRules = "routing_rules"
-        case llmRouter = "llm_router"
     }
 }
 

@@ -114,6 +114,9 @@ enum FileSystemPaths {
         case .antigravityIDE:
             return FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent("Library/Application Support/Antigravity IDE", isDirectory: true)
+        case .gemini:
+            return FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Application Support/com.google.GeminiMacOS", isDirectory: true)
         case .agy, .codex:
             return FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent(".config/antigravity", isDirectory: true)
